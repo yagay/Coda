@@ -1,6 +1,7 @@
 package com.yagay.ycoda
 
 import android.content.ComponentName
+import android.content.Intent
 import android.os.Bundle
 import android.net.Uri
 import androidx.activity.ComponentActivity
@@ -69,6 +70,10 @@ class MainActivity : ComponentActivity() {
         var accountSource by remember { mutableStateOf<PluginSource?>(null) }
         val playlistStore = remember { LocalPlaylists(applicationContext) }
         val playlistUpdates = remember { Mutex() }
+        val librarySync = remember { LibrarySync(applicationContext) }
+        var syncFolder by remember { mutableStateOf(librarySync.folder) }
+        var syncing by remember { mutableStateOf(false) }
+        var syncMessage by remember { mutableStateOf("") }
         val downloadStore = remember { MusicDownloads(applicationContext) }
         var downloads by remember { mutableStateOf(emptyList<MusicDownloads.Entry>()) }
         var removingDownload by remember { mutableStateOf<MusicDownloads.Entry?>(null) }
@@ -119,6 +124,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         fun updatePlaylists(change: () -> List<LocalPlaylist>) {
+            if (syncing) return
             scope.launch {
                 try {
                     playlistUpdates.withLock { playlists = withContext(Dispatchers.IO) { change() } }
@@ -133,6 +139,52 @@ class MainActivity : ComponentActivity() {
             if (uri != null) scope.launch {
                 runCatching { withContext(Dispatchers.IO) { checkNotNull(contentResolver.openInputStream(uri)).use(registry::inspect) } }
                     .onSuccess { pending = it }.onFailure { error = it.message ?: "导入失败" }
+            }
+        }
+        val syncPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri != null) scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        contentResolver.takePersistableUriPermission(uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                        librarySync.connect(uri)
+                    }
+                    syncFolder = uri
+                    syncMessage = "已选择共享目录"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "无法连接共享目录"
+                }
+            }
+        }
+        fun synchronizeLibrary() {
+            val folder = syncFolder ?: return
+            if (syncing) return
+            syncing = true
+            syncMessage = "正在同步收藏和本地歌单"
+            scope.launch {
+                try {
+                    playlistUpdates.withLock {
+                        val currentFavorites = favorites
+                        val update = withContext(Dispatchers.IO) {
+                            val result = librarySync.synchronize(folder, currentFavorites, playlistStore.read())
+                            playlistStore.replace(result.playlists)
+                            check(prefs.edit().putString("favorites", JSONArray(result.favorites).toString()).commit())
+                            librarySync.confirm(result)
+                            result
+                        }
+                        playlists = update.playlists
+                        favorites = update.favorites
+                    }
+                    syncMessage = "资料库同步完成"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    syncMessage = failure.message ?: "资料库同步失败"
+                } finally {
+                    syncing = false
+                }
             }
         }
         fun changePlugins(change: () -> Unit) {
@@ -158,6 +210,7 @@ class MainActivity : ComponentActivity() {
         }
         fun save(key: String, list: List<JSONObject>) { prefs.edit().putString(key, JSONArray(list).toString()).apply() }
         fun setFavorite(song: JSONObject, selected: Boolean) {
+            if (syncing) return
             val remaining = favorites.filter { !sameSong(it, song) }
             favorites = if (selected) listOf(song) + remaining else remaining
             save("favorites", favorites)
@@ -441,6 +494,14 @@ class MainActivity : ComponentActivity() {
                         Text("使用 QuickJS 运行插件，并验证插件提供的作者签名。部分插件接口仍在移植。")
                         Text("AGPL-3.0-or-later · Coda Android 移植")
                         LazyColumn {
+                            item {
+                                Text("资料库同步", style = MaterialTheme.typography.titleLarge)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(enabled=!syncing, onClick={ syncPicker.launch(syncFolder) }) { Text("选择共享目录") }
+                                    TextButton(enabled=!syncing && syncFolder != null,onClick=::synchronizeLibrary) { Text("立即同步") }
+                                }
+                                if (syncMessage.isNotBlank()) Text(syncMessage)
+                            }
                             items(installed, key = { it.plugin.id }) { item ->
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Text(item.plugin.id, Modifier.weight(1f))

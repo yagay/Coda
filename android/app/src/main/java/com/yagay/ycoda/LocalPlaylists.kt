@@ -13,9 +13,7 @@ internal class LocalPlaylists(context: Context) {
     fun read(): List<LocalPlaylist> {
         val data = JSONArray(prefs.getString("playlists", "[]"))
         return List(data.length()) { index ->
-            val entry = data.getJSONObject(index)
-            val songs = entry.getJSONArray("songs")
-            LocalPlaylist(entry.getString("id"), entry.getString("name"), List(songs.length(), songs::getJSONObject))
+            decode(data.getJSONObject(index))
         }
     }
 
@@ -34,6 +32,7 @@ internal class LocalPlaylists(context: Context) {
     }
 
     fun delete(id: String): List<LocalPlaylist> = update { lists -> lists.filterNot { it.id == id } }
+    fun replace(playlists: List<LocalPlaylist>): List<LocalPlaylist> = update { playlists }
 
     private fun change(id: String, change: (LocalPlaylist) -> LocalPlaylist): List<LocalPlaylist> = update { lists ->
         check(lists.any { it.id == id })
@@ -42,9 +41,7 @@ internal class LocalPlaylists(context: Context) {
 
     private fun update(change: (List<LocalPlaylist>) -> List<LocalPlaylist>): List<LocalPlaylist> = synchronized(lock) {
         val updated = change(read())
-        val data = JSONArray(updated.map { playlist ->
-            JSONObject().put("id", playlist.id).put("name", playlist.name).put("songs", JSONArray(playlist.songs))
-        })
+        val data = JSONArray(updated.map(::encode))
         check(prefs.edit().putString("playlists", data.toString()).commit())
         updated
     }
@@ -52,7 +49,15 @@ internal class LocalPlaylists(context: Context) {
     private fun validateName(name: String): String =
         name.trim().also { require(it.isNotEmpty() && it.length <= 80) { "请输入 1 到 80 个字符的歌单名称" } }
 
-    private companion object {
-        val lock = Any()
+    companion object {
+        private val lock = Any()
+
+        fun decode(entry: JSONObject): LocalPlaylist {
+            val songs = entry.getJSONArray("songs")
+            return LocalPlaylist(entry.getString("id"), entry.getString("name"), List(songs.length(), songs::getJSONObject))
+        }
+
+        fun encode(playlist: LocalPlaylist): JSONObject =
+            JSONObject().put("id", playlist.id).put("name", playlist.name).put("songs", JSONArray(playlist.songs))
     }
 }
