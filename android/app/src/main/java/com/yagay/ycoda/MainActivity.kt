@@ -91,6 +91,15 @@ class MainActivity : ComponentActivity() {
         var installed by remember { mutableStateOf(emptyList<PluginRegistry.Installed>()) }
         var pending by remember { mutableStateOf<PluginRegistry.Candidate?>(null) }
         var exportPluginId by rememberSaveable { mutableStateOf<String?>(null) }
+        val catalogStore = remember { PluginCatalogStore(applicationContext) }
+        var catalogs by remember { mutableStateOf(emptyList<PluginCatalog>()) }
+        var catalogDialog by remember { mutableStateOf(false) }
+        var catalogUrl by rememberSaveable { mutableStateOf("") }
+        LaunchedEffect(catalogStore) {
+            try { catalogs = withContext(Dispatchers.IO) { catalogStore.load() } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { /* Import remains available. */ }
+        }
         var lxScript by remember { mutableStateOf<String?>(null) }
         var lxHosts by remember { mutableStateOf("") }
         var registrationRevision by remember { mutableIntStateOf(0) }
@@ -180,6 +189,36 @@ class MainActivity : ComponentActivity() {
             if (uri != null) scope.launch {
                 runCatching { withContext(Dispatchers.IO) { checkNotNull(contentResolver.openInputStream(uri)).use(registry::inspect) } }
                     .onSuccess { pending = it }.onFailure { error = it.message ?: "导入失败" }
+            }
+        }
+        fun addCatalog(read: () -> PluginCatalog) {
+            if (busy) return
+            scope.launch {
+                busy = true
+                error = ""
+                try {
+                    catalogs = withContext(Dispatchers.IO) { catalogStore.add(read()) }
+                    catalogDialog = false
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) { error = "插件源导入失败：" + (failure.message ?: failure.javaClass.simpleName) }
+                finally { busy = false }
+            }
+        }
+        val catalogImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) addCatalog {
+                checkNotNull(contentResolver.openInputStream(uri)).use(PluginCatalog::read)
+            }
+        }
+        fun installFromCatalog(entry: PluginCatalog.Entry) {
+            if (busy || pending != null) return
+            scope.launch {
+                busy = true
+                error = ""
+                try {
+                    pending = withContext(Dispatchers.IO) { PluginCatalog.download(entry, registry) }
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (failure: Exception) { error = "插件下载失败：" + (failure.message ?: failure.javaClass.simpleName) }
+                finally { busy = false }
             }
         }
         val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
@@ -479,6 +518,24 @@ class MainActivity : ComponentActivity() {
                 confirmButton={TextButton(enabled=!busy,onClick={changePlugins { registry.install(candidate) }}){Text("启用")}},
                 dismissButton={TextButton(onClick={pending=null}){Text("取消")}})
         }
+        if (catalogDialog) {
+            AlertDialog(onDismissRequest = { if (!busy) catalogDialog = false },
+                title = { Text("添加插件源") },
+                text = {
+                    Column {
+                        OutlinedTextField(catalogUrl, { catalogUrl = it.take(2048) }, label = { Text("HTTPS index.json 地址") }, singleLine = true)
+                        Text("插件源仅提供下载清单。安装时会校验 SHA-256 并要求确认插件权限。")
+                        TextButton(enabled = !busy, onClick = { catalogDialog = false; catalogImporter.launch(arrayOf("*/*")) }) { Text("从本地 JSON 文件导入") }
+                        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                        if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                confirmButton = { TextButton(enabled = !busy && catalogUrl.isNotBlank(), onClick = {
+                    val url = catalogUrl.trim()
+                    addCatalog { PluginCatalog.fetch(url) }
+                }) { Text("添加") } },
+                dismissButton = { TextButton(enabled = !busy, onClick = { catalogDialog = false }) { Text("取消") } })
+        }
         lxScript?.let { script ->
             AlertDialog(
                 onDismissRequest = { lxScript = null },
@@ -704,9 +761,37 @@ class MainActivity : ComponentActivity() {
                         Button(enabled=!busy,onClick={pending=registry.sample()}){Text("启用 iTunes 试听示例")}
                         OutlinedButton(enabled=!busy,onClick={importer.launch(arrayOf("*/*"))}){Text("导入 .codaplugin")}
                         OutlinedButton(enabled=!busy,onClick={lxImporter.launch(arrayOf("*/*"))}){Text("导入洛雪 .js 音源")}
+                        OutlinedButton(enabled=!busy,onClick={catalogDialog=true}){Text("添加 Coda 插件源")}
                         Text("使用 QuickJS 运行插件，并验证插件提供的作者签名。部分插件接口仍在移植。")
                         Text("AGPL-3.0-or-later · Coda Android 移植")
                         LazyColumn {
+                            catalogs.forEachIndexed { index, catalog ->
+                                item {
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(catalog.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                                        TextButton(enabled = !busy, onClick = {
+                                            scope.launch {
+                                                try { catalogs = withContext(Dispatchers.IO) { catalogStore.remove(index) } }
+                                                catch (cancelled: CancellationException) { throw cancelled }
+                                                catch (failure: Exception) { error = failure.message ?: "无法移除插件源" }
+                                            }
+                                        }) { Text("移除") }
+                                    }
+                                }
+                                items(catalog.entries) { entry ->
+                                    val current = installed.firstOrNull { it.plugin.id == entry.id }
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(entry.name + " · " + entry.version)
+                                            Text(entry.description, style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(enabled = !busy && pending == null && current?.plugin?.manifest?.optString("version") != entry.version,
+                                            onClick = { installFromCatalog(entry) }) {
+                                            Text(if (current == null) "安装" else if (current.plugin.manifest.optString("version") == entry.version) "已安装" else "更新")
+                                        }
+                                    }
+                                }
+                            }
                             item {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Text("AutoMix", Modifier.weight(1f))
