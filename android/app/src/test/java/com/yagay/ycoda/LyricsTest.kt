@@ -2,6 +2,15 @@ package com.yagay.ycoda
 import org.junit.Assert.*
 import org.junit.Test
 class LyricsTest {
+    @Test fun supportsKrcQrcAndLrcxWordTimings() {
+        val krc = Lyrics.parse("", "krc", "[1000,900]<0,300,0>One <350,550,0>two").single()
+        assertEquals(listOf(1000L, 1350L), krc.words.map { it.startMs })
+        val qrc = Lyrics.parse("", "qrc", "[1000,900]One (1000,300)two(1350,550)").single()
+        assertEquals(krc.words, qrc.words)
+        val lrcx = Lyrics.parse("", "lrcx", "[00:01.00]<300,-300>One", "[00:01.00]一").single()
+        assertEquals(LyricWord(1000, 1300, "One"), lrcx.words.single())
+        assertEquals("一", lrcx.translation)
+    }
     @Test fun timedWordsUseAbsoluteMillisecondsAndPreserveSpaces() {
         val line = Lyrics.parse("[00:01]Fallback", "yrc", "[1000,900](1000,300,0)Hello (1400,500,0)world").single()
         assertEquals("Hello world", line.text)

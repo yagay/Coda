@@ -1,6 +1,7 @@
 package com.yagay.ycoda
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
@@ -13,21 +14,34 @@ import javax.crypto.spec.GCMParameterSpec
 internal class PluginSecrets(context: Context, private val plugin: PluginPackage) {
     private val scope = plugin.id + ":" + (plugin.signerFingerprint ?: "unsigned")
     private val values = context.getSharedPreferences("plugin-secrets-$scope", Context.MODE_PRIVATE)
+    private val accounts = context.getSharedPreferences("plugin-accounts-$scope", Context.MODE_PRIVATE)
 
     fun get(slot: String): String? {
         checkSlot(slot)
-        val stored = values.getString(slot, null) ?: return null
-        val data = Base64.getDecoder().decode(stored)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data, 0, IV_LENGTH))
-        cipher.updateAAD("$scope:$slot".encodeToByteArray())
-        return cipher.doFinal(data, IV_LENGTH, data.size - IV_LENGTH).decodeToString(throwOnInvalidSequence = true)
+        return read(values, slot, slot)
     }
 
     fun set(slot: String, value: String?) {
         checkSlot(slot)
+        write(values, slot, slot, value)
+    }
+
+    fun account(source: String): String? = read(accounts, source, "account:$source")
+
+    fun storeAccount(source: String, value: String?) = write(accounts, source, "account:$source", value)
+
+    private fun read(prefs: SharedPreferences, slot: String, aad: String): String? {
+        val stored = prefs.getString(slot, null) ?: return null
+        val data = Base64.getDecoder().decode(stored)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data, 0, IV_LENGTH))
+        cipher.updateAAD("$scope:$aad".encodeToByteArray())
+        return cipher.doFinal(data, IV_LENGTH, data.size - IV_LENGTH).decodeToString(throwOnInvalidSequence = true)
+    }
+
+    private fun write(prefs: SharedPreferences, slot: String, aad: String, value: String?) {
         if (value == null) {
-            check(values.edit().remove(slot).commit())
+            check(prefs.edit().remove(slot).commit())
             return
         }
         val input = value.encodeToByteArray()
@@ -35,9 +49,9 @@ internal class PluginSecrets(context: Context, private val plugin: PluginPackage
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
         check(cipher.iv.size == IV_LENGTH)
-        cipher.updateAAD("$scope:$slot".encodeToByteArray())
+        cipher.updateAAD("$scope:$aad".encodeToByteArray())
         val encrypted = Base64.getEncoder().encodeToString(cipher.iv + cipher.doFinal(input))
-        check(values.edit().putString(slot, encrypted).commit())
+        check(prefs.edit().putString(slot, encrypted).commit())
     }
 
     private fun checkSlot(slot: String) {

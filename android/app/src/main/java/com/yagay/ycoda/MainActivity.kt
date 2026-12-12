@@ -7,6 +7,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,10 +22,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.drawable.toBitmap
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.session.MediaController
@@ -29,6 +40,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -53,6 +66,19 @@ class MainActivity : ComponentActivity() {
         var installed by remember { mutableStateOf(emptyList<PluginRegistry.Installed>()) }
         var pending by remember { mutableStateOf<PluginRegistry.Candidate?>(null) }
         val sources = remember(installed) { PluginSource.enabled(installed) }
+        var accountSource by remember { mutableStateOf<PluginSource?>(null) }
+        val playlistStore = remember { LocalPlaylists(applicationContext) }
+        val playlistUpdates = remember { Mutex() }
+        val downloadStore = remember { MusicDownloads(applicationContext) }
+        var downloads by remember { mutableStateOf(emptyList<MusicDownloads.Entry>()) }
+        var removingDownload by remember { mutableStateOf<MusicDownloads.Entry?>(null) }
+        var playlists by remember { mutableStateOf(emptyList<LocalPlaylist>()) }
+        var selectedPlaylist by remember { mutableStateOf<String?>(null) }
+        var playlistSong by remember { mutableStateOf<JSONObject?>(null) }
+        var nameDialog by remember { mutableStateOf(false) }
+        var renamingPlaylist by remember { mutableStateOf<String?>(null) }
+        var playlistName by remember { mutableStateOf("") }
+        var deletingPlaylist by remember { mutableStateOf<LocalPlaylist?>(null) }
         var query by remember { mutableStateOf("") }
         var songs by remember { mutableStateOf(emptyList<JSONObject>()) }
         var favorites by remember { mutableStateOf(readList(prefs.getString("favorites", "[]")!!)) }
@@ -66,10 +92,42 @@ class MainActivity : ComponentActivity() {
         var duration by remember { mutableLongStateOf(0) }
         var lyrics by remember { mutableStateOf(emptyList<LyricLine>()) }
         var currentSong by remember { mutableStateOf<JSONObject?>(null) }
+        LaunchedEffect(tab, downloadStore) {
+            do {
+                try {
+                    downloads = withContext(Dispatchers.IO) { downloadStore.read() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "无法读取下载"
+                }
+                if (tab == 1) delay(1500)
+            } while (tab == 1)
+        }
         LaunchedEffect(registry) {
             runCatching { withContext(Dispatchers.IO) { registry.load() } }
                 .onSuccess { installed = it }
                 .onFailure { error = it.message ?: "无法读取已安装插件" }
+        }
+        LaunchedEffect(playlistStore) {
+            try {
+                playlists = withContext(Dispatchers.IO) { playlistStore.read() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = failure.message ?: "无法读取本地歌单"
+            }
+        }
+        fun updatePlaylists(change: () -> List<LocalPlaylist>) {
+            scope.launch {
+                try {
+                    playlistUpdates.withLock { playlists = withContext(Dispatchers.IO) { change() } }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "无法更新本地歌单"
+                }
+            }
         }
         val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) scope.launch {
@@ -122,40 +180,82 @@ class MainActivity : ComponentActivity() {
                 } catch (e: Exception) { error = e.message ?: "搜索失败" } finally { busy = false }
             }
         }
-        fun play(song: JSONObject) {
+        fun route(song: JSONObject): PluginSource? {
             val pluginId = song.optString("_ycodaPlugin")
             val sourceId = song.optString("_ycodaSource", song.optString("source"))
-            val trackSource = sources.firstOrNull { candidate ->
+            val identified = sources.firstOrNull { candidate ->
                 candidate.id == sourceId && (pluginId.isEmpty() || candidate.plugin.id == pluginId)
-            } ?: sources.singleOrNull()?.takeIf { pluginId.isEmpty() && sourceId.isEmpty() }
-            if (trackSource == null) {
+            }
+            if (identified != null || pluginId.isNotEmpty() || sourceId.isNotEmpty()) return identified
+            val previewHost = song.optJSONObject("data")?.optString("preview")?.let(Uri::parse)?.host
+            if (previewHost?.let { it.endsWith(".apple.com") || it.endsWith(".mzstatic.com") } == true) {
+                sources.firstOrNull { it.id == "sample-previews" && it.plugin.id == "sample-previews" }?.let { return it }
+            }
+            return sources.singleOrNull()
+        }
+        fun pluginSong(song: JSONObject) = JSONObject(song.toString()).apply { remove("_ycodaPlugin"); remove("_ycodaSource") }
+        suspend fun resolveAudio(song: JSONObject, source: PluginSource): JSONObject {
+            val host = PluginHost(this@MainActivity, source.plugin)
+            val result = host.invoke("playback.audio@1", "getAudioSource", JSONArray().put(pluginSong(song)).put("standard"), source.id) as JSONObject
+            require(result.isNull("encryption")) { "不支持受保护的音频格式" }
+            return result
+        }
+        fun download(song: JSONObject) {
+            val trackSource = route(song) ?: run { error = "请先启用对应插件"; return }
+            if (busy) return
+            scope.launch {
+                busy = true
+                error = ""
+                try {
+                    val result = resolveAudio(song, trackSource)
+                    downloads = withContext(Dispatchers.IO) {
+                        downloadStore.enqueue(song, Uri.parse(result.getString("url")), result.optString("format"))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = failure.message ?: "无法下载歌曲"
+                } finally {
+                    busy = false
+                }
+            }
+        }
+        fun play(song: JSONObject, offlineUri: Uri? = null) {
+            val trackSource = route(song)
+            val savedUri = offlineUri ?: downloads.firstOrNull { sameSong(it.song, song) && it.uri != null }?.uri
+            if (trackSource == null && savedUri == null) {
                 error = "请先启用对应插件"
                 return
             }
             val player = controller ?: run { error = "播放器尚未连接"; return }
-            val host = PluginHost(this@MainActivity, trackSource.plugin)
-            val pluginSong = JSONObject(song.toString()).apply { remove("_ycodaPlugin"); remove("_ycodaSource") }
             if (busy) return
             scope.launch {
                 busy = true; error = ""
                 try {
-                    val source = host.invoke("playback.audio@1","getAudioSource",JSONArray().put(pluginSong).put("standard"), trackSource.id) as JSONObject
-                    require(source.isNull("encryption")) { "不支持受保护的音频格式" }
-                    val uri = Uri.parse(source.getString("url"))
-                    require(uri.scheme == "https" && !uri.host.isNullOrBlank())
+                    val uri = savedUri ?: Uri.parse(resolveAudio(song, checkNotNull(trackSource)).getString("url")).also {
+                        require(it.scheme == "https" && !it.host.isNullOrBlank())
+                    }
                     val metadata = MediaMetadata.Builder().setTitle(song.optString("title")).setArtist(artist(song))
                         .setArtworkUri(song.optString("coverUrl").takeIf { it.startsWith("https://") }?.let(Uri::parse)).build()
-                    player.setMediaItem(MediaItem.Builder().setMediaId(trackSource.plugin.id + ":" + trackSource.id + ":" + song.optString("id")).setUri(uri).setMediaMetadata(metadata).build())
+                    player.setMediaItem(MediaItem.Builder().setMediaId(songIdentity(song).joinToString(":")).setUri(uri).setMediaMetadata(metadata).build())
                     player.prepare(); player.play()
                     currentSong = song
                     history = (listOf(song) + history.filter { !sameSong(it, song) }).take(1000)
                     save("history", history)
                     lyrics = emptyList()
-                    runCatching { host.invoke("lyrics@1","getLyrics",JSONArray().put(pluginSong), trackSource.id) as? JSONObject }
+                    if (trackSource != null) runCatching {
+                        PluginHost(this@MainActivity, trackSource.plugin)
+                            .invoke("lyrics@1", "getLyrics", JSONArray().put(pluginSong(song)), trackSource.id) as? JSONObject
+                    }
                         .getOrNull()?.let { result ->
                             val main = result.optJSONObject("main")
-                            val format = main?.takeUnless { it.optBoolean("encrypted") }?.optString("format").orEmpty()
-                            lyrics = Lyrics.parse(result.optString("lrc"), format, main?.optString("text").orEmpty())
+                            val format = main?.optString("format").orEmpty()
+                            val packed = main?.optString("text").orEmpty()
+                            val timed = if (main?.optBoolean("encrypted") == true) {
+                                if (format == "krc") runCatching { PluginLyrics.decryptKrc(packed) }.getOrDefault("") else ""
+                            } else packed
+                            lyrics = Lyrics.parse(result.optString("lrc"), format, timed,
+                                result.optString("translation"), result.optString("romanization"))
                         }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -179,6 +279,81 @@ class MainActivity : ComponentActivity() {
                 confirmButton={TextButton(enabled=!busy,onClick={changePlugins { registry.install(candidate) }}){Text("启用")}},
                 dismissButton={TextButton(onClick={pending=null}){Text("取消")}})
         }
+        accountSource?.let { PluginAccountDialog(this@MainActivity, it) { accountSource = null } }
+        if (nameDialog) {
+            AlertDialog(
+                onDismissRequest = { nameDialog = false; playlistSong = null },
+                title = { Text(if (renamingPlaylist == null) "新建歌单" else "重命名歌单") },
+                text = { OutlinedTextField(playlistName, { playlistName = it.take(80) }, label = { Text("歌单名称") }, singleLine = true) },
+                confirmButton = {
+                    TextButton(enabled = playlistName.isNotBlank(), onClick = {
+                        val name = playlistName
+                        val id = renamingPlaylist
+                        val song = playlistSong
+                        updatePlaylists { if (id == null) playlistStore.create(name, song) else playlistStore.rename(id, name) }
+                        nameDialog = false
+                        playlistSong = null
+                    }) { Text("保存") }
+                },
+                dismissButton = { TextButton(onClick = { nameDialog = false; playlistSong = null }) { Text("取消") } }
+            )
+        } else playlistSong?.let { song ->
+            AlertDialog(
+                onDismissRequest = { playlistSong = null },
+                title = { Text("添加到歌单") },
+                text = {
+                    LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                        items(playlists, key = { it.id }) { playlist ->
+                            TextButton(onClick = {
+                                updatePlaylists { playlistStore.addSong(playlist.id, song) }
+                                playlistSong = null
+                            }) { Text(playlist.name) }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { renamingPlaylist = null; playlistName = ""; nameDialog = true }) { Text("新建歌单") }
+                },
+                dismissButton = { TextButton(onClick = { playlistSong = null }) { Text("取消") } }
+            )
+        }
+        deletingPlaylist?.let { playlist ->
+            AlertDialog(
+                onDismissRequest = { deletingPlaylist = null },
+                title = { Text("删除歌单？") },
+                text = { Text(playlist.name) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        updatePlaylists { playlistStore.delete(playlist.id) }
+                        deletingPlaylist = null
+                        selectedPlaylist = null
+                    }) { Text("删除") }
+                },
+                dismissButton = { TextButton(onClick = { deletingPlaylist = null }) { Text("取消") } }
+            )
+        }
+        removingDownload?.let { entry ->
+            AlertDialog(
+                onDismissRequest = { removingDownload = null },
+                title = { Text("移除下载？") },
+                text = { Text(entry.song.optString("title")) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        removingDownload = null
+                        scope.launch {
+                            try {
+                                downloads = withContext(Dispatchers.IO) { downloadStore.remove(entry.id) }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                error = failure.message ?: "无法移除下载"
+                            }
+                        }
+                    }) { Text("移除") }
+                },
+                dismissButton = { TextButton(onClick = { removingDownload = null }) { Text("取消") } }
+            )
+        }
         Scaffold(bottomBar={
             Column {
                 if (title.isNotBlank()) Surface(tonalElevation=4.dp) {
@@ -187,8 +362,8 @@ class MainActivity : ComponentActivity() {
                         TextButton(onClick={controller?.let { if(it.isPlaying)it.pause()else it.play() }}) { Text(if(playing)"暂停" else "播放") }
                     }
                 }
-                NavigationBar { listOf("搜索","资料库","设置","播放").forEachIndexed { i, label ->
-                    NavigationBarItem(selected=tab==i,onClick={tab=i},icon={Text(listOf("⌕","♫","⚙","▶")[i])},label={Text(label)})
+                NavigationBar { listOf("搜索","资料库","设置","播放","发现").forEachIndexed { i, label ->
+                    NavigationBarItem(selected=tab==i,onClick={tab=i},icon={Text(listOf("⌕","♫","⚙","▶","◈")[i])},label={Text(label)})
                 } }
             }
         }) { insets ->
@@ -204,13 +379,60 @@ class MainActivity : ComponentActivity() {
                         }
                         Text(if (sources.isEmpty()) "未启用音乐插件" else "${sources.size} 个已启用音源",
                             style=MaterialTheme.typography.labelMedium)
-                        LazyColumn { items(songs) { song -> SongRow(song,{play(song)},{setFavorite(song, true)}) } }
+                        LazyColumn { items(songs) { song ->
+                            SongRow(song,{play(song)},{setFavorite(song, true)}, addToPlaylist = { playlistSong = song }, download = { download(song) })
+                        } }
                     }
-                    1 -> LazyColumn {
-                        item { Text("收藏",style=MaterialTheme.typography.titleLarge) }
-                        items(favorites) { song -> SongRow(song,{play(song)},{setFavorite(song, false)},"移除") }
-                        item { Text("最近播放",style=MaterialTheme.typography.titleLarge) }
-                        items(history) { song -> SongRow(song,{play(song)},{setFavorite(song, true)}) }
+                    1 -> {
+                        val playlist = playlists.firstOrNull { it.id == selectedPlaylist }
+                        LazyColumn {
+                            if (playlist == null) {
+                                item {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text("本地歌单", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                                        TextButton(onClick = {
+                                            renamingPlaylist = null
+                                            playlistName = ""
+                                            nameDialog = true
+                                        }) { Text("新建歌单") }
+                                    }
+                                }
+                                items(playlists, key = { "playlist-" + it.id }) { list ->
+                                    TextButton(onClick = { selectedPlaylist = list.id }) { Text("${list.name} · ${list.songs.size} 首") }
+                                }
+                                if (downloads.isNotEmpty()) item { Text("下载", style = MaterialTheme.typography.titleLarge) }
+                                items(downloads, key = { "download-" + it.id }) { entry ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        TextButton(enabled = entry.uri != null, onClick = { play(entry.song, entry.uri) }, modifier = Modifier.weight(1f)) {
+                                            Text(entry.song.optString("title") + " · " + entry.label)
+                                        }
+                                        TextButton(onClick = { removingDownload = entry }) { Text("移除") }
+                                    }
+                                }
+                                item { Text("收藏", style = MaterialTheme.typography.titleLarge) }
+                                items(favorites) { song -> SongRow(song,{play(song)},{setFavorite(song, false)},"移除",{ playlistSong = song },{ download(song) }) }
+                                item { Text("最近播放", style = MaterialTheme.typography.titleLarge) }
+                                items(history) { song -> SongRow(song,{play(song)},{setFavorite(song, true)},addToPlaylist = { playlistSong = song },download = { download(song) }) }
+                            } else {
+                                item {
+                                    TextButton(onClick = { selectedPlaylist = null }) { Text("返回资料库") }
+                                    Text(playlist.name, style = MaterialTheme.typography.titleLarge)
+                                    Row {
+                                        TextButton(onClick = {
+                                            renamingPlaylist = playlist.id
+                                            playlistName = playlist.name
+                                            nameDialog = true
+                                        }) { Text("重命名") }
+                                        TextButton(onClick = { deletingPlaylist = playlist }) { Text("删除歌单") }
+                                    }
+                                }
+                                items(playlist.songs) { song ->
+                                    SongRow(song, { play(song) }, {
+                                        updatePlaylists { playlistStore.removeSong(playlist.id, song) }
+                                    }, "移出")
+                                }
+                            }
+                        }
                     }
                     2 -> {
                         Text("插件管理",style=MaterialTheme.typography.titleLarge)
@@ -227,20 +449,60 @@ class MainActivity : ComponentActivity() {
                                     }) { Text(if (item.enabled) "停用插件" else "启用插件") }
                                 }
                             }
+                            items(sources.filter { "auth@1" in it.capabilities }) { source ->
+                                TextButton(enabled=!busy,onClick={ accountSource = source }) { Text("${source.id} 账号") }
+                            }
                         }
                     }
                     3 -> {
-                        currentSong?.let { AsyncImage(model=it.optString("coverUrl"),contentDescription="封面",modifier=Modifier.fillMaxWidth().height(220.dp)) }
-                        Text(title.ifBlank{"未播放"},style=MaterialTheme.typography.headlineSmall)
-                        Slider(value=if(duration>0)position.toFloat().coerceIn(0f,duration.toFloat()) else 0f,onValueChange={controller?.seekTo(it.toLong())},valueRange=0f..duration.coerceAtLeast(1).toFloat())
-                        Text(format(position)+" / "+format(duration))
-                        Button(onClick={controller?.let{if(it.isPlaying)it.pause()else it.play()}}){Text(if(playing)"暂停" else "播放")}
-                        val activeLine = Lyrics.active(lyrics, position)
-                        LazyColumn {
-                            itemsIndexed(lyrics) { index, line ->
-                                LyricRow(line, position, index == activeLine) { controller?.seekTo(line.timeMs) }
+                        val cover = currentSong?.optString("coverUrl")
+                        val themeColor = MaterialTheme.colorScheme.primary
+                        var coverColor by remember(cover, themeColor) { mutableStateOf(themeColor) }
+                        val glow by animateColorAsState(coverColor, tween(700), label = "cover glow")
+                        val phase = if (playing) {
+                            val transition = rememberInfiniteTransition(label = "cover movement")
+                            transition.animateFloat(0.2f, 0.8f,
+                                infiniteRepeatable(tween(7_000), RepeatMode.Reverse), label = "cover position").value
+                        } else 0.5f
+                        Column(Modifier.fillMaxSize().drawBehind {
+                            if (cover.isNullOrBlank() || size.minDimension <= 0) return@drawBehind
+                            drawRect(Brush.radialGradient(
+                                listOf(glow.copy(alpha = 0.22f), Color.Transparent),
+                                center = Offset(size.width * phase, size.height * 0.23f),
+                                radius = size.maxDimension * 0.75f
+                            ))
+                        }) {
+                            if (!cover.isNullOrBlank()) AsyncImage(
+                                model = cover, contentDescription = "封面",
+                                modifier = Modifier.fillMaxWidth().height(220.dp),
+                                onSuccess = { image ->
+                                    runCatching {
+                                        val bitmap = image.result.drawable.toBitmap(12, 12)
+                                        val colors = IntArray(144)
+                                        bitmap.getPixels(colors, 0, 12, 0, 0, 12, 12)
+                                        val visible = colors.filter { android.graphics.Color.alpha(it) > 127 }
+                                        if (visible.isNotEmpty()) coverColor = Color(
+                                            visible.map(android.graphics.Color::red).average().toInt(),
+                                            visible.map(android.graphics.Color::green).average().toInt(),
+                                            visible.map(android.graphics.Color::blue).average().toInt()
+                                        )
+                                    }
+                                }
+                            )
+                            Text(title.ifBlank{"未播放"},style=MaterialTheme.typography.headlineSmall)
+                            Slider(value=if(duration>0)position.toFloat().coerceIn(0f,duration.toFloat()) else 0f,onValueChange={controller?.seekTo(it.toLong())},valueRange=0f..duration.coerceAtLeast(1).toFloat())
+                            Text(format(position)+" / "+format(duration))
+                            Button(onClick={controller?.let{if(it.isPlaying)it.pause()else it.play()}}){Text(if(playing)"暂停" else "播放")}
+                            val activeLine = Lyrics.active(lyrics, position)
+                            LazyColumn {
+                                itemsIndexed(lyrics) { index, line ->
+                                    LyricRow(line, position, index == activeLine) { controller?.seekTo(line.timeMs) }
+                                }
                             }
                         }
+                    }
+                    4 -> DiscoveryScreen(this@MainActivity, sources) { song ->
+                        SongRow(song, { play(song) }, { setFavorite(song, true) }, addToPlaylist = { playlistSong = song }, download = { download(song) })
                     }
                 }
             }
@@ -258,14 +520,31 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        Text(text, Modifier.fillMaxWidth().clickable(onClick = seek).padding(8.dp), color = colors.onSurface)
+        Column(Modifier.fillMaxWidth().clickable(onClick = seek).padding(8.dp)) {
+            Text(text, color = colors.onSurface)
+            line.translation?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
+            line.romanization?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant) }
+        }
     }
 
-    @Composable private fun SongRow(song:JSONObject,play:()->Unit,favorite:()->Unit,action:String="收藏") {
+    @Composable private fun SongRow(
+        song: JSONObject, play: () -> Unit, favorite: () -> Unit, action: String = "收藏",
+        addToPlaylist: (() -> Unit)? = null, download: (() -> Unit)? = null
+    ) {
         Row(Modifier.fillMaxWidth().clickable(onClick=play).padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
             AsyncImage(model=song.optString("coverUrl"),contentDescription=null,modifier=Modifier.size(52.dp))
             Column(Modifier.weight(1f).padding(horizontal=10.dp)){Text(song.optString("title"),maxLines=2);Text(artist(song),style=MaterialTheme.typography.bodySmall)}
             TextButton(onClick=favorite){Text(action)}
+            if (addToPlaylist != null || download != null) {
+                var menu by remember { mutableStateOf(false) }
+                Box {
+                    TextButton(onClick = { menu = true }) { Text("更多") }
+                    DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                        if (addToPlaylist != null) DropdownMenuItem(text = { Text("添加到歌单") }, onClick = { menu = false; addToPlaylist() })
+                        if (download != null) DropdownMenuItem(text = { Text("下载") }, onClick = { menu = false; download() })
+                    }
+                }
+            }
         }
     }
     private fun artist(song: JSONObject): String = when(val a=song.opt("artists")) {
@@ -273,9 +552,10 @@ class MainActivity : ComponentActivity() {
         else -> a?.toString() ?: ""
     }
     private fun sameSong(first: JSONObject, second: JSONObject): Boolean {
-        val (firstPlugin, firstSource, firstId) = songIdentity(first)
-        val (secondPlugin, secondSource, secondId) = songIdentity(second)
-        return firstId == secondId && (firstSource == secondSource || firstSource.isEmpty() || secondSource.isEmpty()) &&
+        val (firstPlugin, firstSource, firstId, firstKind) = songIdentity(first)
+        val (secondPlugin, secondSource, secondId, secondKind) = songIdentity(second)
+        return firstId == secondId && firstKind == secondKind &&
+            (firstSource == secondSource || firstSource.isEmpty() || secondSource.isEmpty()) &&
             (firstPlugin == secondPlugin || firstPlugin.isEmpty() || secondPlugin.isEmpty())
     }
     private fun readList(raw: String): List<JSONObject> = runCatching { JSONArray(raw).let { a -> List(a.length()) { a.getJSONObject(it) } } }.getOrDefault(emptyList())

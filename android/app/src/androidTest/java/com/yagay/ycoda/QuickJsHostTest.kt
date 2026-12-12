@@ -1,5 +1,12 @@
 package com.yagay.ycoda
 
+import android.content.ComponentName
+import android.net.Uri
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.session.MediaBrowser
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -11,7 +18,11 @@ import org.junit.Test
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Base64
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -103,6 +114,124 @@ class QuickJsHostTest {
         } finally {
             registry.setEnabled(sample, false)
         }
+    }
+
+    @Test fun sampleProvidesDiscoverableChart() = runBlocking {
+        val result = PluginHost(context, PluginPackage.sample(context))
+            .invoke("coda.charts@1", "getToplists", JSONArray()) as JSONArray
+        assertEquals("most-played", result.getJSONObject(0).getString("id"))
+    }
+
+    @Test fun savedAccountIsRestoredInsideTheCapabilityRuntime() = runBlocking {
+        val manifest = JSONObject("""{"id":"auth-test","sources":[{"id":"test","requires":["auth@1","lyrics@1"]}]}""")
+        val script = """
+            module.exports.activate = coda => {
+              let token = "";
+              coda.sources.register({id: "test", capabilities: {
+                "auth@1": { async restoreSession(credentials) { token = credentials.token; } },
+                "lyrics@1": { async getLyrics() { return {lrc: token}; } }
+              }});
+            };
+        """.trimIndent()
+        val plugin = PluginPackage(manifest, script, JSONObject())
+        val accounts = PluginSecrets(context, plugin)
+        accounts.storeAccount("test", """{"credentials":{"token":"test-value"},"nickname":"Test"}""")
+        try {
+            val result = PluginHost(context, plugin).invoke("lyrics@1", "getLyrics", JSONArray()) as JSONObject
+            assertEquals("test-value", result.getString("lrc"))
+        } finally {
+            accounts.storeAccount("test", null)
+        }
+    }
+
+    @Test fun mediaBrowserCanReadDownloadLibraryRoot() {
+        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+        val connection = MediaBrowser.Builder(context, token).buildAsync()
+        val browser = connection.get(10, TimeUnit.SECONDS)
+        try {
+            val root = callOnMain { browser.getLibraryRoot(null) }.get(10, TimeUnit.SECONDS).value
+            assertEquals("ycoda.downloads", root?.mediaId)
+            val page = callOnMain { browser.getChildren(checkNotNull(root).mediaId, 0, 20, null) }
+                .get(10, TimeUnit.SECONDS)
+            assertNotNull(page.value)
+        } finally {
+            callOnMain { MediaController.releaseFuture(connection) }
+        }
+    }
+
+    @Test fun mediaControllerStillPlaysLocalAudio() {
+        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+        val connection = MediaController.Builder(context, token).buildAsync()
+        val controller = connection.get(10, TimeUnit.SECONDS)
+        val fixture = File.createTempFile("ycoda-playback", ".wav", context.cacheDir)
+        try {
+            fixture.writeBytes(waveFixture())
+            callOnMain {
+                controller.setMediaItem(MediaItem.fromUri(Uri.fromFile(fixture)))
+                controller.prepare()
+                controller.play()
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (System.nanoTime() < deadline) {
+                val played = callOnMain {
+                    check(controller.playerError == null) { controller.playerError.toString() }
+                    controller.currentPosition > 0 || controller.playbackState == Player.STATE_ENDED
+                }
+                if (played) return
+                Thread.sleep(30)
+            }
+            error("Media session did not start playback")
+        } finally {
+            callOnMain {
+                controller.stop()
+                controller.clearMediaItems()
+                MediaController.releaseFuture(connection)
+            }
+            fixture.delete()
+        }
+    }
+
+    private fun waveFixture(): ByteArray {
+        val sampleRate = 8_000
+        val dataSize = sampleRate * 2
+        return ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".encodeToByteArray())
+            putInt(36 + dataSize)
+            put("WAVEfmt ".encodeToByteArray())
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(sampleRate)
+            putInt(sampleRate * 2)
+            putShort(2)
+            putShort(16)
+            put("data".encodeToByteArray())
+            putInt(dataSize)
+        }.array()
+    }
+
+    private fun <T> callOnMain(block: () -> T): T {
+        val result = java.util.concurrent.FutureTask(block)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(result)
+        return result.get()
+    }
+
+    @Test fun localPlaylistMutationsPersistAcrossInstances() {
+        val library = LocalPlaylists(context)
+        val song = JSONObject().put("id", "track-one").put("source", "example")
+        val id = library.create("Test playlist", song).last().id
+        try {
+            library.addSong(id, song)
+            library.rename(id, "Renamed playlist")
+            val reloaded = LocalPlaylists(context).read().single { it.id == id }
+            assertEquals("Renamed playlist", reloaded.name)
+            assertEquals(1, reloaded.songs.size)
+            library.removeSong(id, song)
+            assertTrue(LocalPlaylists(context).read().single { it.id == id }.songs.isEmpty())
+        } finally {
+            library.delete(id)
+        }
+        assertTrue(LocalPlaylists(context).read().none { it.id == id })
     }
 
     @Test fun runawayScriptIsInterrupted() {

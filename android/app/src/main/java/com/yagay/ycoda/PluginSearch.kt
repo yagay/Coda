@@ -52,4 +52,5 @@ internal suspend fun searchPlugins(context: Context, sources: List<PluginSource>
 internal data class SearchResult(val songs: List<JSONObject>, val failed: Int)
 
 internal fun songIdentity(song: JSONObject): List<String> =
-    listOf(song.optString("_ycodaPlugin"), song.optString("_ycodaSource", song.optString("source")), song.optString("id"))
+    listOf(song.optString("_ycodaPlugin"), song.optString("_ycodaSource", song.optString("source")),
+        song.optString("id"), song.optString("kind", "song"))

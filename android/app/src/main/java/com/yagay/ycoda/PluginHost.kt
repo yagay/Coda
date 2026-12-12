@@ -70,6 +70,9 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                     .put("language", language).put("osVersion", Build.VERSION.RELEASE).put("deviceId", deviceId()))
                 .put("locales", plugin.locales)
                 .put("sources", sources)
+            val restore = if (capability != "auth@1" || member in setOf("logout", "getProfile", "getMembership")) {
+                secrets.account(source)?.let { JSONObject(it).optJSONObject("credentials") }
+            } else null
             val script = buildString {
                 appendLine(asset("coda-android-bridge.js"))
                 appendLine("const codaCall = androidBridge(globalThis.__codaHost, JSON.parse(" + JSONObject.quote(setup.toString()) + "));")
@@ -79,6 +82,12 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 appendLine("try {")
                 appendLine("(0, eval)(" + JSONObject.quote(plugin.script) + ");")
                 appendLine("await codaCall(globalThis.__coda_activate__);")
+                if (restore != null) {
+                    val restoreArgs = listOf(source, "auth@1", "restoreSession", JSONArray().put(restore).toString())
+                        .joinToString(", ", transform = JSONObject::quote)
+                    appendLine("try { await codaCall(globalThis.__coda_invoke__, $restoreArgs); } " +
+                        "catch (error) { if (error.code !== 'unsupported') throw error; }")
+                }
                 appendLine("const value = await codaCall(globalThis.__coda_invoke__, " +
                     listOf(source, capability, member, args.toString()).joinToString(", ", transform = JSONObject::quote) + ");")
                 appendLine("return JSON.stringify({value: value ?? null});")
@@ -196,7 +205,15 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
         }
         "random" -> binary(ByteArray(args.getInt(0).also { require(it in 0..65536) }).also(SecureRandom()::nextBytes))
         "uuid" -> UUID.randomUUID().toString()
-        "decrypt.schemes" -> JSONObject().put("audio", JSONArray()).put("lyrics", JSONArray())
+        "decrypt.schemes" -> JSONObject().put("audio", JSONArray()).put("lyrics", JSONArray(listOf("krc", "lrcx")))
+        "decrypt.lyrics" -> {
+            require(args.getString(0) == "krc") { "Unsupported lyric container" }
+            PluginLyrics.decryptKrc(args.getString(1))
+        }
+        "decrypt.lrcxFactors" -> PluginLyrics.factors(args.getString(0))
+        "decrypt.lrcxTiming" -> PluginLyrics.timing(args.getLong(0), args.getLong(1), args.getInt(2))?.let { (start, duration) ->
+            JSONObject().put("start", start).put("duration", duration)
+        } ?: JSONObject.NULL
         else -> error("Unsupported plugin host operation: $method")
     }
 
