@@ -68,7 +68,15 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
     internal suspend fun registrations(): JSONObject =
         evaluate("", "activate", JSONArray(), plugin.source, null, probe = true) as JSONObject
 
-    private suspend fun evaluate(capability: String, member: String, args: JSONArray, source: String, file: PluginFile?, probe: Boolean = false): Any? =
+    private data class QrSession(val event: suspend (JSONObject) -> Unit, val wait: suspend () -> Unit)
+
+    internal suspend fun loginQrSession(source: String, channel: String?,
+        onEvent: suspend (JSONObject) -> Unit, awaitPoll: suspend () -> Unit): JSONObject =
+        evaluate("auth@1", "qrSession", JSONArray().apply { channel?.let { put(it) } },
+            source, null, qr = QrSession(onEvent, awaitPoll)) as JSONObject
+
+    private suspend fun evaluate(capability: String, member: String, args: JSONArray, source: String, file: PluginFile?,
+        probe: Boolean = false, qr: QrSession? = null): Any? =
         withContext(Dispatchers.IO) {
             fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
             val sources = JSONObject()
@@ -94,6 +102,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
             val script = buildString {
                 appendLine(asset("coda-android-bridge.js"))
                 appendLine("const codaCall = androidBridge(globalThis.__codaHost, JSON.parse(" + JSONObject.quote(setup.toString()) + "));")
+                if (qr != null) appendLine("const codaQrTransport = globalThis.__codaHost;")
                 appendLine("delete globalThis.__codaHost;")
                 appendLine(asset("coda-plugin-preload.js"))
                 appendLine("(async () => {")
@@ -107,6 +116,41 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                         "catch (error) { if (error.code !== 'unsupported') throw error; }")
                 }
                 if (probe) appendLine("const value = null;")
+                else if (qr != null) {
+                    appendLine("const qrSource = " + JSONObject.quote(source) + ";")
+                    appendLine("const qrArgs = " + JSONObject.quote(args.toString()) + ";")
+                    appendLine("""
+                        const qrCall = (member, args) => codaCall(globalThis.__coda_invoke__, qrSource, 'auth@1', member, JSON.stringify(args));
+                        const qrHost = (method, args) => {
+                            const reply = JSON.parse(codaQrTransport(JSON.stringify([method, args])));
+                            if (reply.error) throw Object.assign(new Error(reply.error.message), reply.error);
+                            return reply.value;
+                        };
+                        const value = await (async () => {
+                            let key;
+                            let confirmed = false;
+                            try {
+                                const created = await qrCall('createQr', JSON.parse(qrArgs));
+                                key = created.key;
+                                qrHost('auth.qrEvent', [{type:'created', response:created}]);
+                                const deadline = Date.now() + 150000;
+                                while (Date.now() < deadline) {
+                                    qrHost('auth.qrWait', []);
+                                    const result = await qrCall('checkLogin', [key]);
+                                    if (result.status === 'confirmed') { confirmed = true; return result; }
+                                    if (result.status === 'expired' || result.status === 'error') return result;
+                                    if (result.status === 'scanned') qrHost('auth.qrEvent', [{type:'scanned'}]);
+                                    else if (result.status !== 'waiting') throw new Error('Unknown QR status');
+                                }
+                                return {status:'timeout'};
+                            } finally {
+                                if (key && !confirmed) {
+                                    try { await qrCall('cancelQr', [key]); } catch (_) {}
+                                }
+                            }
+                        })();
+                    """.trimIndent())
+                }
                 else appendLine("const value = await codaCall(globalThis.__coda_invoke__, " +
                     listOf(source, capability, member, args.toString()).joinToString(", ", transform = JSONObject::quote) + ");")
                 appendLine("return JSON.stringify({value: value ?? null});")
@@ -114,7 +158,8 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 appendLine("finally { globalThis.__coda_deactivate__(); }")
                 appendLine("})()")
             }
-            val timeout = if (!probe && (file != null || plugin.allowed("ui.web") || plugin.allowed("files.pick"))) 120_000 else TIMEOUT_MS
+            val timeout = if (qr != null) 210_000 else if (!probe && (file != null || plugin.allowed("ui.web") || plugin.allowed("files.pick"))) 120_000 else TIMEOUT_MS
+            val sessionJob = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.toLong())
             val files = linkedMapOf<String, PluginFile>()
             if (file != null) files[file.handle] = file
@@ -126,7 +171,20 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                     val request = JSONArray(call)
                     method = request.getString(0)
                     val arguments = request.getJSONArray(1)
-                    val value = if (method == "sources.register") {
+                    val value = if (method == "auth.qrEvent" && qr != null) {
+                        runBlocking {
+                            if (sessionJob?.isActive == false) throw kotlinx.coroutines.CancellationException()
+                            qr.event(arguments.getJSONObject(0))
+                        }
+                        JSONObject.NULL
+                    } else if (method == "auth.qrWait" && qr != null) {
+                        runBlocking {
+                            if (sessionJob?.isActive == false) throw kotlinx.coroutines.CancellationException()
+                            qr.wait()
+                            if (sessionJob?.isActive == false) throw kotlinx.coroutines.CancellationException()
+                        }
+                        JSONObject.NULL
+                    } else if (method == "sources.register") {
                         val id = arguments.getString(0)
                         require(sources.has(id)) { "未声明的音源：$id" }
                         registrations.put(id, arguments.getJSONObject(1))

@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
-import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -80,41 +79,45 @@ internal fun PluginAccountDialog(context: Context, source: PluginSource, dismiss
                 // Refresh once when an unscanned code expires while YCoda is visible.
                 // Never refresh repeatedly in another app or after a code has been scanned.
                 for (attempt in 0..1) {
-                    var key: String? = null
-                    var confirmed = false
                     var scanned = false
                     var refresh = false
                     try {
                         status = "正在取得登录二维码"
-                        val args = JSONArray().apply { selected.id?.let { put(it) } }
-                        val response = host.invoke("auth@1", "createQr", args, source.id) as JSONObject
-                        key = response.getString("key")
-                        statusKey = key
-                        qrImage = withContext(Dispatchers.Default) { qrBitmap(response) }
-                        status = response.optString("prompt").ifBlank { "请使用音乐平台 App 扫码" }
-                        val deadline = SystemClock.elapsedRealtime() + 150_000L
-                        while (SystemClock.elapsedRealtime() < deadline) {
-                            withTimeoutOrNull(2_000L) { wake.receiveCatching() }
-                            val result = host.invoke("auth@1", "checkLogin", JSONArray().put(key), source.id) as JSONObject
-                            when (result.optString("status")) {
-                                "waiting" -> Unit
-                                "scanned" -> { scanned = true; status = "已扫码，请在官方 App 确认" }
-                                "confirmed" -> {
-                                    val credentials = result.getJSONObject("credentials")
-                                    val saved = JSONObject().put("credentials", credentials)
-                                        .put("nickname", result.optString("nickname", source.id))
-                                    withContext(Dispatchers.IO) { secrets.storeAccount(source.id, saved.toString()) }
-                                    account = saved
-                                    confirmed = true
-                                    status = "已登录"
-                                    return@launch
+                        val result = host.loginQrSession(source.id, selected.id,
+                            onEvent = { event ->
+                                when (event.optString("type")) {
+                                    "created" -> {
+                                        val response = event.getJSONObject("response")
+                                        val bitmap = withContext(Dispatchers.Default) { qrBitmap(response) }
+                                        withContext(Dispatchers.Main) {
+                                            statusKey = response.getString("key")
+                                            qrImage = bitmap
+                                            status = response.optString("prompt").ifBlank { "请使用音乐平台 App 扫码" }
+                                        }
+                                    }
+                                    "scanned" -> withContext(Dispatchers.Main) {
+                                        scanned = true
+                                        status = "已扫码，请在官方 App 确认"
+                                    }
                                 }
-                                "expired" -> { status = "二维码已过期"; break }
-                                else -> error(result.optString("message").ifBlank { "平台登录失败" })
+                            },
+                            awaitPoll = { withTimeoutOrNull(2_000L) { wake.receiveCatching() }; Unit })
+                        when (result.optString("status")) {
+                            "confirmed" -> {
+                                val credentials = result.getJSONObject("credentials")
+                                val saved = JSONObject().put("credentials", credentials)
+                                    .put("nickname", result.optString("nickname", source.id))
+                                withContext(Dispatchers.IO) { secrets.storeAccount(source.id, saved.toString()) }
+                                account = saved
+                                status = "已登录"
+                                return@launch
                             }
+                            "expired" -> status = "平台确认二维码已过期"
+                            "timeout" -> status = "二维码等待超时"
+                            else -> error(result.optString("message").ifBlank { "平台登录失败" })
                         }
-                        if (status != "二维码已过期") status = "二维码等待超时"
-                        refresh = attempt == 0 && !scanned && lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
+                        refresh = attempt == 0 && !scanned && savedImage == null &&
+                            lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
                     } finally {
                         statusKey = null
                         qrImage = null
@@ -123,9 +126,6 @@ internal fun PluginAccountDialog(context: Context, source: PluginSource, dismiss
                         handoffStatus = ""
                         withContext(NonCancellable + Dispatchers.IO) {
                             image?.let { PluginQrHandoff.remove(context, it) }
-                            if (!confirmed && key != null && source.supports("auth@1", "cancelQr")) {
-                                runCatching { host.invoke("auth@1", "cancelQr", JSONArray().put(key), source.id) }
-                            }
                         }
                     }
                     if (!refresh) break
