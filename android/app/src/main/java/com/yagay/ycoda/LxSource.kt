@@ -50,6 +50,27 @@ internal object LxSource {
         return archive.toByteArray()
     }
 
+    /**
+     * Older locally generated LX archives embedded the adapter at import time.
+     * Reuse the current adapter only for unsigned LX wrappers whose source hash
+     * matches their generated ID. Keep original archive bytes and permissions.
+     */
+    fun runtimeScript(context: Context, plugin: PluginPackage): String {
+        if (!plugin.manifest.optBoolean("lx") || plugin.signerFingerprint != null) return plugin.script
+        val marker = "\nmodule.exports.activate = coda => activateLxSource(coda, "
+        val offset = plugin.script.lastIndexOf(marker)
+        if (offset < 0 || !plugin.script.endsWith(");")) return plugin.script
+        val args = runCatching {
+            JSONArray("[" + plugin.script.substring(offset + marker.length, plugin.script.length - 2) + "]")
+        }.getOrNull() ?: return plugin.script
+        if (args.length() != 2 || args.opt(0) !is String || args.optJSONObject(1) == null) return plugin.script
+        val raw = args.getString(0)
+        val expected = "lx-" + MessageDigest.getInstance("SHA-256").digest(raw.encodeToByteArray()).toHexString().take(24)
+        if (expected != plugin.id || args.getJSONObject(1).optString("id") != expected) return plugin.script
+        val adapter = context.assets.open("lx-source-adapter.js").bufferedReader().use { it.readText() }
+        return adapter + marker + JSONObject.quote(raw) + ", " + args.getJSONObject(1).toString() + ");"
+    }
+
     fun track(song: JSONObject, source: String): JSONObject? =
         platform[source.lowercase(Locale.ROOT)]?.let { JSONObject(song.toString()).put("lxSource", it) }
 

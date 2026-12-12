@@ -95,7 +95,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 appendLine(asset("coda-plugin-preload.js"))
                 appendLine("(async () => {")
                 appendLine("try {")
-                appendLine("(0, eval)(" + JSONObject.quote(plugin.script) + ");")
+                appendLine("(0, eval)(" + JSONObject.quote(LxSource.runtimeScript(context, plugin)) + ");")
                 appendLine("await codaCall(globalThis.__coda_activate__);")
                 if (restore != null) {
                     val restoreArgs = listOf(source, "auth@1", "restoreSession", JSONArray().put(restore).toString())

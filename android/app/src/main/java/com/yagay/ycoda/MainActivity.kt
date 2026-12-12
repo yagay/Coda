@@ -686,7 +686,12 @@ class MainActivity : ComponentActivity() {
                                             appendLine("  " + source.id + ": " + source.capabilities.sorted().joinToString())
                                             appendLine("  foreignSongs=" + (source.value("playback.audio@1", "foreignSongs") == true))
                                         }
-                                        registration.failures[item.plugin.id]?.let { appendLine("  初始化失败（详情见界面）") }
+                                        registration.failures[item.plugin.id]?.let { detail ->
+                                            // Redact common URL/credential shapes before copying diagnostics.
+                                            val redacted = detail.replace(Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE), "[URL]")
+                                                .replace(Regex("(token|cookie|authorization|password|secret|api[_-]?key)\\s*[:=]\\s*[^\\s,;]+", RegexOption.IGNORE_CASE), "$1=[已隐藏]")
+                                            appendLine("  初始化失败：" + redacted.take(300))
+                                        }
                                     }
                                     appendLine("运行记录（不含请求地址、参数或账号）：")
                                     append(PluginDiagnostics.report())

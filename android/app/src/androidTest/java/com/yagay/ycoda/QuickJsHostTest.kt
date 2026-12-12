@@ -176,6 +176,23 @@ class QuickJsHostTest {
         assertEquals("most-played", result.getJSONObject(0).getString("id"))
     }
 
+    @Test fun lxPromiseEventsAndExistingWrapperUpgrade() = runBlocking {
+        val script = """
+            const { on, send, EVENT_NAMES } = globalThis.lx;
+            on(EVENT_NAMES.request, async () => 'https://example.com/test.mp3').then(() =>
+              send(EVENT_NAMES.inited, {sources:{wy:{type:'music',actions:['musicUrl'],qualitys:['128k']}}})
+            );
+        """.trimIndent()
+        val candidate = PluginRegistry(context).inspect(LxSource.archive(context, script, "example.com").inputStream())
+        val plugin = candidate.plugin
+        val marker = "\nmodule.exports.activate = coda => activateLxSource(coda, "
+        val old = plugin.copy(script = "function activateLxSource() { throw new Error('old adapter'); }" +
+            marker + plugin.script.substringAfterLast(marker))
+        val registered = PluginHost(context, old).registrations()
+        assertTrue(registered.has(old.id))
+        assertTrue(LxSource.runtimeScript(context, old.copy(signerFingerprint = "signed")) == old.script)
+    }
+
     @Test fun importedLxScriptResolvesPlayUrlAndLyrics() = runBlocking {
         val text = """
             const {on, send, EVENT_NAMES, utils} = globalThis.lx;
