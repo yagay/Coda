@@ -133,6 +133,12 @@ class MainActivity : ComponentActivity() {
         var playlistName by remember { mutableStateOf("") }
         var deletingPlaylist by remember { mutableStateOf<LocalPlaylist?>(null) }
         var query by remember { mutableStateOf("") }
+        var searchSourceKey by rememberSaveable { mutableStateOf<String?>(null) }
+        var searchSourceMenu by remember { mutableStateOf(false) }
+        var playbackAccountPrompt by remember { mutableStateOf<PluginSource?>(null) }
+        val searchableSources = sources.filter { it.supports("search@1", "searchSongs") }
+        fun sourceKey(source: PluginSource) = source.plugin.id + ":" + source.id
+        val selectedSearchSource = searchableSources.firstOrNull { sourceKey(it) == searchSourceKey }
         var songs by remember { mutableStateOf(emptyList<JSONObject>()) }
         var favorites by remember { mutableStateOf(readList(prefs.getString("favorites", "[]")!!)) }
         var history by remember { mutableStateOf(readList(prefs.getString("history", "[]")!!)) }
@@ -373,7 +379,7 @@ class MainActivity : ComponentActivity() {
             scope.launch {
                 busy = true; error = ""
                 try {
-                    val result = searchPlugins(this@MainActivity, sources, keyword)
+                    val result = searchPlugins(this@MainActivity, selectedSearchSource?.let { listOf(it) } ?: searchableSources, keyword)
                     songs = result.songs
                     if (result.failed > 0) error = result.errors.joinToString("\n")
                     else if (songs.isEmpty()) error = "未找到歌曲"
@@ -400,6 +406,7 @@ class MainActivity : ComponentActivity() {
             val track = pluginSong(song)
             val candidates = PluginAudioRoutes.candidates(track, source, sources)
             val failures = mutableListOf<String>()
+            var membershipSource: PluginSource? = null
             for ((candidate, payload) in candidates) {
                 try {
                     val args = JSONArray().put(payload).put("standard")
@@ -412,9 +419,12 @@ class MainActivity : ComponentActivity() {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
+                    if (failure is PluginCallException && failure.code == "membership-required" && membershipSource == null)
+                        membershipSource = candidate
                     failures.add(candidate.name + "：" + (failure.message ?: "播放解析失败").take(160))
                 }
             }
+            playbackAccountPrompt = membershipSource
             error(if (failures.isEmpty()) "没有兼容的播放音源" else failures.joinToString("\n"))
         }
         suspend fun resolveLyrics(song: JSONObject, source: PluginSource): JSONObject? {
@@ -575,6 +585,16 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = { lxScript = null }) { Text("取消") } }
             )
         }
+        playbackAccountPrompt?.let { source ->
+            AlertDialog(onDismissRequest = { playbackAccountPrompt = null },
+                title = { Text(source.name + " 播放权限") },
+                text = { Text("平台要求相应会员权益。请检查账号登录状态和该歌曲的授权，或选择其他有权播放的歌曲。") },
+                confirmButton = { TextButton(onClick = {
+                    playbackAccountPrompt = null
+                    accountSource = source
+                }, enabled = "auth@1" in source.capabilities) { Text("查看平台账号") } },
+                dismissButton = { TextButton(onClick = { playbackAccountPrompt = null }) { Text("关闭") } })
+        }
         accountSource?.let { PluginAccountDialog(this@MainActivity, it) { accountSource = null } }
         if (nameDialog) {
             AlertDialog(
@@ -680,6 +700,29 @@ class MainActivity : ComponentActivity() {
                             searchable.isEmpty() -> "当前仅有非搜索音源，请安装支持搜索的平台插件"
                             else -> "搜索音源：" + searchable.joinToString { it.name }
                         }, style=MaterialTheme.typography.labelMedium)
+                        if (searchableSources.isNotEmpty()) {
+                            Box {
+                                TextButton(enabled = !busy, onClick = { searchSourceMenu = true }) {
+                                    Text("搜索范围：" + (selectedSearchSource?.name ?: "全部平台"))
+                                }
+                                DropdownMenu(expanded = searchSourceMenu, onDismissRequest = { searchSourceMenu = false }) {
+                                    DropdownMenuItem(text = { Text("全部平台") }, onClick = {
+                                        searchSourceKey = null
+                                        searchSourceMenu = false
+                                        songs = emptyList()
+                                        error = ""
+                                    })
+                                    searchableSources.forEach { source ->
+                                        DropdownMenuItem(text = { Text(source.name) }, onClick = {
+                                            searchSourceKey = sourceKey(source)
+                                            searchSourceMenu = false
+                                            songs = emptyList()
+                                            error = ""
+                                        })
+                                    }
+                                }
+                            }
+                        }
                         if (registration.failures.isNotEmpty()) Text("部分插件初始化失败，请在插件管理查看详情", color=MaterialTheme.colorScheme.error)
                         LazyColumn { items(songs) { song ->
                             SongRow(song,{play(song)},{setFavorite(song, true)}, addToPlaylist = { playlistSong = song }, download = { download(song) }, enqueue = { play(song, enqueue = true) })

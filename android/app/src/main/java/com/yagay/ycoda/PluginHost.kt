@@ -47,6 +47,9 @@ import javax.crypto.spec.OAEPParameterSpec
 import javax.crypto.spec.PSource
 import javax.crypto.spec.SecretKeySpec
 
+internal class PluginCallException(val code: String, message: String) : IllegalStateException(message)
+private class PluginTransportException(val code: String, message: String) : IllegalArgumentException(message)
+
 class PluginHost(private val context: Context, private val plugin: PluginPackage) {
     private val storageId = plugin.id + (plugin.signerFingerprint?.let { "-$it" } ?: "")
     private val prefs = context.getSharedPreferences("plugin-" + storageId, Context.MODE_PRIVATE)
@@ -116,10 +119,12 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
             val files = linkedMapOf<String, PluginFile>()
             if (file != null) files[file.handle] = file
             val registrations = JSONObject()
+            var blockedTransport: PluginTransportException? = null
             val bridge = QuickJs.Bridge { call ->
+                var method = "unknown"
                 try {
                     val request = JSONArray(call)
-                    val method = request.getString(0)
+                    method = request.getString(0)
                     val arguments = request.getJSONArray(1)
                     val value = if (method == "sources.register") {
                         val id = arguments.getString(0)
@@ -129,8 +134,11 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                     } else dispatch(method, arguments, deadline, files)
                     JSONObject().put("value", value).toString()
                 } catch (error: Exception) {
-                    PluginDiagnostics.record(plugin.id, source, "bridge", error.javaClass.simpleName)
-                    JSONObject().put("error", JSONObject().put("code", "host")
+                    val transport = error as? PluginTransportException
+                    if (transport != null) blockedTransport = transport
+                    val code = transport?.code ?: "host"
+                    PluginDiagnostics.record(plugin.id, source, "bridge.$method", transport?.code ?: error.javaClass.simpleName)
+                    JSONObject().put("error", JSONObject().put("code", code)
                         .put("message", error.message ?: "Host operation failed")).toString()
                 }
             }
@@ -143,8 +151,15 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
             if (result.has("error")) {
                 // Do not log plugin-supplied text, credentials, URLs or request bodies.
                 android.util.Log.w("YCodaPlugin", "${plugin.id}/$source $capability.$member failed")
-                PluginDiagnostics.record(plugin.id, source, "$capability.$member", result.optString("code", "script"))
-                error("${plugin.id} · $capability.$member: " + result.getString("error"))
+                val code = result.optString("code", "script")
+                PluginDiagnostics.record(plugin.id, source, "$capability.$member", code)
+                val transport = blockedTransport
+                val message = when {
+                    transport != null && (code == "signer" || code == transport.code) -> transport.message.orEmpty()
+                    code == "membership-required" -> "平台要求当前账号具有相应会员权益，请登录并确认歌曲播放权限。"
+                    else -> result.getString("error")
+                }
+                throw PluginCallException(code, "${plugin.id} · $capability.$member: " + message)
             }
             PluginDiagnostics.record(plugin.id, source, "$capability.$member", "ok")
             if (probe) registrations else result.opt("value")
@@ -315,8 +330,12 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
         val requestDeadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.coerceAtMost(limit)))
         val firstHost = target.host
         for (hop in 0..5) {
-            require(target.isHttps && target.port == 443 && target.username.isEmpty() && target.password.isEmpty() &&
-                allowedHost(target.host)) { "Undeclared HTTPS host: ${target.host}" }
+            if (!target.isHttps) throw PluginTransportException("cleartext-blocked",
+                "插件使用不安全的 HTTP 服务；请等待插件作者提供 HTTPS 接口，避免泄露账号数据。")
+            if (target.port != 443) throw PluginTransportException("port-blocked", "插件使用未支持的 HTTPS 端口")
+            if (target.username.isNotEmpty() || target.password.isNotEmpty())
+                throw PluginTransportException("url-credentials-blocked", "不允许在请求地址中携带账号密码")
+            if (!allowedHost(target.host)) throw PluginTransportException("host-not-declared", "插件未声明请求域名权限")
             val request = Request.Builder().url(target)
             headers.keys().forEach { key ->
                 val lower = key.lowercase(Locale.ROOT)
