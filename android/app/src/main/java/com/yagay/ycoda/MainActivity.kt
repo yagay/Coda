@@ -209,6 +209,14 @@ class MainActivity : ComponentActivity() {
                 checkNotNull(contentResolver.openInputStream(uri)).use(PluginCatalog::read)
             }
         }
+        fun refreshCatalog(catalog: PluginCatalog) {
+            val address = PluginCatalog.refreshAddress(catalog)
+            if (address == null) {
+                error = "无法自动识别索引地址，请重新导入最新 JSON"
+                return
+            }
+            addCatalog { PluginCatalog.fetch(address) }
+        }
         fun installFromCatalog(entry: PluginCatalog.Entry) {
             if (busy || pending != null) return
             scope.launch {
@@ -217,7 +225,10 @@ class MainActivity : ComponentActivity() {
                 try {
                     pending = withContext(Dispatchers.IO) { PluginCatalog.download(entry, registry) }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) { error = "插件下载失败：" + (failure.message ?: failure.javaClass.simpleName) }
+                catch (failure: Exception) {
+                    error = "插件下载失败：" + (failure.message ?: failure.javaClass.simpleName)
+                    PluginDiagnostics.record(entry.id, "", "catalog.download", if (failure.message.orEmpty().contains("SHA-256")) "hash_mismatch" else failure.javaClass.simpleName)
+                }
                 finally { busy = false }
             }
         }
@@ -769,6 +780,7 @@ class MainActivity : ComponentActivity() {
                                 item {
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                         Text(catalog.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                                        TextButton(enabled = !busy, onClick = { refreshCatalog(catalog) }) { Text("刷新") }
                                         TextButton(enabled = !busy, onClick = {
                                             scope.launch {
                                                 try { catalogs = withContext(Dispatchers.IO) { catalogStore.remove(index) } }

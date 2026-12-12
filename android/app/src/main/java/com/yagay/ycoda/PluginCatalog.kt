@@ -45,10 +45,47 @@ internal data class PluginCatalog(val name: String, val entries: List<Entry>, va
 
         fun fetch(url: String): PluginCatalog = read(get(url, INDEX_LIMIT).inputStream())
 
+        fun refreshAddress(catalog: PluginCatalog): String? {
+            val roots = catalog.entries.map { entry ->
+                val raw = githubMirror(entry.url) ?: return null
+                val parts = raw.toHttpUrl().pathSegments
+                if (parts.size != 5 || parts[3] != "plugins") return null
+                "https://raw.githubusercontent.com/" + parts.take(3).joinToString("/") + "/index.json"
+            }.distinct()
+            return roots.singleOrNull()
+        }
+
+        fun githubMirror(address: String): String? {
+            val url = checkedUrl(address)
+            if (url.host != "cdn.jsdelivr.net" || url.query != null || url.fragment != null) return null
+            val parts = url.pathSegments
+            if (parts.size < 4 || parts[0] != "gh") return null
+            val repoRef = parts[2].split('@')
+            if (repoRef.size != 2 || (listOf(parts[1]) + repoRef + parts.drop(3)).any {
+                    !it.matches(Regex("[a-zA-Z0-9._-]+")) || it == "." || it == ".."
+                }) return null
+            return "https://raw.githubusercontent.com/" + (listOf(parts[1]) + repoRef + parts.drop(3)).joinToString("/")
+        }
+
         fun download(entry: Entry, registry: PluginRegistry): PluginRegistry.Candidate {
-            val bytes = get(entry.url, PACKAGE_LIMIT)
-            require(MessageDigest.getInstance("SHA-256").digest(bytes).toHexString() == entry.sha256) { "SHA-256 校验失败，插件可能已更新或被改动" }
-            val candidate = registry.inspect(bytes.inputStream())
+            val addresses = listOfNotNull(entry.url, githubMirror(entry.url)).distinct()
+            val errors = mutableListOf<String>()
+            var verified: ByteArray? = null
+            for (address in addresses) {
+                try {
+                    val bytes = get(address, PACKAGE_LIMIT)
+                    require(MessageDigest.getInstance("SHA-256").digest(bytes).toHexString() == entry.sha256) {
+                        "SHA-256 不匹配，请刷新插件源"
+                    }
+                    verified = bytes
+                    break
+                } catch (failure: Exception) {
+                    errors.add(checkedUrl(address).host + "：" + (failure.message ?: failure.javaClass.simpleName).take(200))
+                }
+            }
+            val bytes = verified ?: error(errors.joinToString("\n"))
+            val candidate = try { registry.inspect(bytes.inputStream()) }
+                catch (failure: Exception) { error("插件包校验失败：" + (failure.message ?: failure.javaClass.simpleName)) }
             require(candidate.plugin.id == entry.id && candidate.plugin.manifest.optString("version") == entry.version) { "插件 ID 或版本与索引不一致" }
             return candidate
         }
