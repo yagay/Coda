@@ -22,7 +22,7 @@ data class PluginPackage(
         val sources = manifest.getJSONArray("sources")
         val ids = (0 until sources.length()).map { sources.getJSONObject(it).getString("id") }
         require(ids.isNotEmpty() && ids.distinct().size == ids.size && ids.all { it.matches(Regex("[a-z0-9._-]{1,64}")) })
-        require(hosts.all { it.matches(Regex("(?:\\*\\.)?[a-zA-Z0-9.-]+")) }) { "Explicit HTTPS domains required" }
+        require(hosts.all(PluginDomains::valid)) { "插件声明了无效的网络域名" }
         require(script.length <= 2_000_000)
     }
     companion object {

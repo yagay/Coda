@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -89,6 +90,7 @@ class MainActivity : ComponentActivity() {
         val registry = remember { PluginRegistry(applicationContext) }
         var installed by remember { mutableStateOf(emptyList<PluginRegistry.Installed>()) }
         var pending by remember { mutableStateOf<PluginRegistry.Candidate?>(null) }
+        var exportPluginId by rememberSaveable { mutableStateOf<String?>(null) }
         var lxScript by remember { mutableStateOf<String?>(null) }
         var lxHosts by remember { mutableStateOf("") }
         val sources = remember(installed) { PluginSource.enabled(installed) }
@@ -171,6 +173,28 @@ class MainActivity : ComponentActivity() {
             if (uri != null) scope.launch {
                 runCatching { withContext(Dispatchers.IO) { checkNotNull(contentResolver.openInputStream(uri)).use(registry::inspect) } }
                     .onSuccess { pending = it }.onFailure { error = it.message ?: "导入失败" }
+            }
+        }
+        val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+            val id = exportPluginId
+            exportPluginId = null
+            if (uri != null && id != null) scope.launch {
+                busy = true
+                error = ""
+                try {
+                    withContext(Dispatchers.IO) {
+                        val bytes = registry.exportArchive(id)
+                        checkNotNull(contentResolver.openOutputStream(uri, "wt")) { "无法打开保存位置" }
+                            .use { it.write(bytes) }
+                    }
+                    android.widget.Toast.makeText(this@MainActivity, "插件导出成功", android.widget.Toast.LENGTH_SHORT).show()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    error = "插件导出失败：" + (failure.message ?: failure.javaClass.simpleName)
+                } finally {
+                    busy = false
+                }
             }
         }
         val lxImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -438,7 +462,9 @@ class MainActivity : ComponentActivity() {
             AlertDialog(onDismissRequest={pending=null},title={Text("启用第三方插件？")},text={
                 val signature = plugin.signerFingerprint?.let { "签名已验证\n签名者指纹：$it" } ?: "未提供作者签名"
                 Text(plugin.id + "\n" + signature + "\n权限：" + (plugin.manifest.optJSONArray("permissions") ?: JSONArray()) +
-                    "\n网络域名：" + plugin.hosts.joinToString() + "\n仅安装你信任的插件。")
+                    "\n网络域名：" + plugin.hosts.joinToString() +
+                    (if ("*" in plugin.hosts) "\n警告：此插件申请访问所有 HTTPS 域名，请仔细确认来源。" else "") +
+                    "\n仅安装你信任的插件。")
             },
                 confirmButton={TextButton(enabled=!busy,onClick={changePlugins { registry.install(candidate) }}){Text("启用")}},
                 dismissButton={TextButton(onClick={pending=null}){Text("取消")}})
@@ -668,6 +694,19 @@ class MainActivity : ComponentActivity() {
                             items(installed, key = { it.plugin.id }) { item ->
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     Text(item.plugin.id, Modifier.weight(1f))
+                                    if (registry.canExport(item.plugin.id)) {
+                                        TextButton(enabled = !busy && exportPluginId == null, onClick = {
+                                            exportPluginId = item.plugin.id
+                                            val version = item.plugin.manifest.optString("version", "1")
+                                                .replace(Regex("[^a-zA-Z0-9._-]"), "_").take(40)
+                                            try {
+                                                exporter.launch("${item.plugin.id}-$version.codaplugin")
+                                            } catch (failure: Exception) {
+                                                exportPluginId = null
+                                                error = "无法打开保存对话框：" + (failure.message ?: failure.javaClass.simpleName)
+                                            }
+                                        }) { Text("导出") }
+                                    }
                                     TextButton(enabled=!busy,onClick={
                                         changePlugins { registry.setEnabled(item.plugin.id, !item.enabled) }
                                     }) { Text(if (item.enabled) "停用插件" else "启用插件") }

@@ -123,7 +123,11 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 }
             }
             val result = JSONObject(QuickJs.evaluate(script, bridge, timeout))
-            if (result.has("error")) error(result.getString("error"))
+            if (result.has("error")) {
+                // Do not log plugin-supplied text, credentials, URLs or request bodies.
+                android.util.Log.w("YCodaPlugin", "${plugin.id}/$source $capability.$member failed")
+                error("${plugin.id} · $capability.$member: " + result.getString("error"))
+            }
             result.opt("value")
         }
 
@@ -347,10 +351,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
         error("Redirect limit exceeded")
     }
 
-    private fun allowedHost(host: String): Boolean = plugin.hosts.any { rule ->
-        val pattern = rule.lowercase(Locale.ROOT)
-        host == pattern || (pattern.startsWith("*.") && host.endsWith(pattern.substring(1)))
-    }
+    private fun allowedHost(host: String): Boolean = PluginDomains.allows(plugin.hosts, host)
 
     private fun deviceId(): String = synchronized(deviceLock) {
         prefs.getString("__coda.deviceId", null) ?: UUID.randomUUID().toString().also {

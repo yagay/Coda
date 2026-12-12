@@ -67,6 +67,27 @@ internal class PluginRegistry(private val context: Context) {
         setEnabled(id, true)
     }
 
+    fun canExport(id: String): Boolean = id != SAMPLE_ID
+
+    /** Export the exact installed archive, not a reconstructed or re-signed package.
+     * Account data, cookies, secrets and runtime storage are not part of this export. */
+    fun exportArchive(id: String): ByteArray {
+        require(id.matches(Regex("[a-z0-9-]{1,64}")) && canExport(id)) { "该插件不可导出" }
+        val bytes = archive(id).openRead().use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                require(output.size() + count <= 32 * 1024 * 1024) { "插件包超过 32 MB" }
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        }
+        require(PluginPackage.read(bytes.inputStream()).id == id) { "插件标识不匹配" }
+        return bytes
+    }
+
     fun setEnabled(id: String, enabled: Boolean) {
         check(settings.edit().putBoolean("enabled-$id", enabled).commit())
     }
