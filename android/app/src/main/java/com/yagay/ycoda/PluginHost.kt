@@ -62,7 +62,10 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
         evaluate("coda.cloud@1", "uploadCloudFile", JSONArray().put(file.handle), source, file)
     }
 
-    private suspend fun evaluate(capability: String, member: String, args: JSONArray, source: String, file: PluginFile?): Any? =
+    internal suspend fun registrations(): JSONObject =
+        evaluate("", "activate", JSONArray(), plugin.source, null, probe = true) as JSONObject
+
+    private suspend fun evaluate(capability: String, member: String, args: JSONArray, source: String, file: PluginFile?, probe: Boolean = false): Any? =
         withContext(Dispatchers.IO) {
             fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
             val sources = JSONObject()
@@ -82,7 +85,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                     .put("language", language).put("osVersion", Build.VERSION.RELEASE).put("deviceId", deviceId()))
                 .put("locales", plugin.locales)
                 .put("sources", sources)
-            val restore = if (capability != "auth@1" || member in setOf("logout", "getProfile", "getMembership")) {
+            val restore = if (!probe && (capability != "auth@1" || member in setOf("logout", "getProfile", "getMembership"))) {
                 secrets.account(source)?.let { JSONObject(it).optJSONObject("credentials") }
             } else null
             val script = buildString {
@@ -100,23 +103,31 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                     appendLine("try { await codaCall(globalThis.__coda_invoke__, $restoreArgs); } " +
                         "catch (error) { if (error.code !== 'unsupported') throw error; }")
                 }
-                appendLine("const value = await codaCall(globalThis.__coda_invoke__, " +
+                if (probe) appendLine("const value = null;")
+                else appendLine("const value = await codaCall(globalThis.__coda_invoke__, " +
                     listOf(source, capability, member, args.toString()).joinToString(", ", transform = JSONObject::quote) + ");")
                 appendLine("return JSON.stringify({value: value ?? null});")
                 appendLine("} catch (error) { return JSON.stringify({error: String(error)}); }")
                 appendLine("finally { globalThis.__coda_deactivate__(); }")
                 appendLine("})()")
             }
-            val timeout = if (file != null || plugin.allowed("ui.web") || plugin.allowed("files.pick")) 120_000 else TIMEOUT_MS
+            val timeout = if (!probe && (file != null || plugin.allowed("ui.web") || plugin.allowed("files.pick"))) 120_000 else TIMEOUT_MS
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.toLong())
             val files = linkedMapOf<String, PluginFile>()
             if (file != null) files[file.handle] = file
+            val registrations = JSONObject()
             val bridge = QuickJs.Bridge { call ->
                 try {
                     val request = JSONArray(call)
                     val method = request.getString(0)
                     val arguments = request.getJSONArray(1)
-                    JSONObject().put("value", dispatch(method, arguments, deadline, files)).toString()
+                    val value = if (method == "sources.register") {
+                        val id = arguments.getString(0)
+                        require(sources.has(id)) { "未声明的音源：$id" }
+                        registrations.put(id, arguments.getJSONObject(1))
+                        JSONObject.NULL
+                    } else dispatch(method, arguments, deadline, files)
+                    JSONObject().put("value", value).toString()
                 } catch (error: Exception) {
                     JSONObject().put("error", JSONObject().put("code", "host")
                         .put("message", error.message ?: "Host operation failed")).toString()
@@ -128,11 +139,11 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 android.util.Log.w("YCodaPlugin", "${plugin.id}/$source $capability.$member failed")
                 error("${plugin.id} · $capability.$member: " + result.getString("error"))
             }
-            result.opt("value")
+            if (probe) registrations else result.opt("value")
         }
 
     private fun dispatch(method: String, args: JSONArray, deadline: Long, files: MutableMap<String, PluginFile>): Any? = when (method) {
-        "sources.register", "log" -> JSONObject.NULL
+        "log" -> JSONObject.NULL
         "timer.wait" -> {
             Thread.sleep(minOf(args.getLong(0).coerceAtLeast(0), remaining(deadline)))
             JSONObject.NULL

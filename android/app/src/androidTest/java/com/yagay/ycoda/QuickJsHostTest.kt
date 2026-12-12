@@ -39,6 +39,25 @@ import java.util.zip.ZipOutputStream
 class QuickJsHostTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun registrationReportsActualMembersAndMissingSources() = runBlocking {
+        val manifest = JSONObject("""{"id":"registration-test","sources":[{"id":"one","requires":["search@1","coda.home@1"]},{"id":"missing","requires":["search@1"]}]}""")
+        val script = """
+            module.exports.activate = coda => coda.sources.register({
+              id: "one", capabilities: {
+                "search@1": { async searchSongs() { return {items: []}; } },
+                "coda.home@1": { blocks: [{slot: "songs", layout: "songs"}], async getHomeFeed() { return {songs: []}; } }
+              }
+            });
+        """.trimIndent()
+        val plugin = PluginPackage(manifest, script, JSONObject())
+        val result = registerPlugins(context, listOf(PluginRegistry.Installed(plugin, true)))
+        assertEquals(listOf("one"), result.sources.map { it.id })
+        assertTrue(result.sources.single().supports("search@1", "searchSongs"))
+        assertTrue(!result.sources.single().supports("search@1", "searchArtists"))
+        assertTrue(result.sources.single().value("coda.home@1", "blocks") is JSONArray)
+        assertTrue(result.failures.getValue(plugin.id).contains("missing"))
+    }
+
     @Test fun packagedSampleActivatesAndReturnsLyrics() = runBlocking {
         val result = PluginHost(context, PluginPackage.sample(context))
             .invoke("lyrics@1", "getLyrics", JSONArray().put(JSONObject()))

@@ -93,7 +93,14 @@ class MainActivity : ComponentActivity() {
         var exportPluginId by rememberSaveable { mutableStateOf<String?>(null) }
         var lxScript by remember { mutableStateOf<String?>(null) }
         var lxHosts by remember { mutableStateOf("") }
-        val sources = remember(installed) { PluginSource.enabled(installed) }
+        var registrationRevision by remember { mutableIntStateOf(0) }
+        var registration by remember(installed, registrationRevision) {
+            mutableStateOf(SourceRegistrationResult(checking = installed.any { it.enabled }))
+        }
+        val sources = registration.sources
+        LaunchedEffect(installed, registrationRevision) {
+            registration = registerPlugins(this@MainActivity, installed)
+        }
         var accountSource by remember { mutableStateOf<PluginSource?>(null) }
         var cloudUploadSource by remember { mutableStateOf<PluginSource?>(null) }
         val playlistStore = remember { LocalPlaylists(applicationContext) }
@@ -303,8 +310,12 @@ class MainActivity : ComponentActivity() {
             save("favorites", favorites)
         }
         fun performSearch() {
-            if (sources.none { "search@1" in it.capabilities }) {
-                error = "请先在设置启用支持搜索的插件"
+            if (registration.checking) {
+                error = "正在初始化音源，请稍后搜索"
+                return
+            }
+            if (sources.none { it.supports("search@1", "searchSongs") }) {
+                error = if (sources.any { "playback.audio@1" in it.capabilities }) "当前音源仅提供播放接口，请安装支持歌曲搜索的平台插件" else "请先在插件管理启用支持搜索的插件"
                 return
             }
             if (query.isBlank() || busy) return
@@ -314,7 +325,8 @@ class MainActivity : ComponentActivity() {
                 try {
                     val result = searchPlugins(this@MainActivity, sources, keyword)
                     songs = result.songs
-                    if (result.failed > 0) error = "${result.failed} 个音源搜索失败"
+                    if (result.failed > 0) error = result.errors.joinToString("\n")
+                    else if (songs.isEmpty()) error = "未找到歌曲"
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (e: Exception) { error = e.message ?: "搜索失败" } finally { busy = false }
@@ -595,8 +607,14 @@ class MainActivity : ComponentActivity() {
                             OutlinedTextField(query,{query=it},label={Text("歌曲 / 歌手")},singleLine=true,modifier=Modifier.weight(1f))
                             TextButton(onClick={performSearch()},enabled=!busy){Text("搜索")}
                         }
-                        Text(if (sources.isEmpty()) "未启用音乐插件" else "${sources.size} 个已启用音源",
-                            style=MaterialTheme.typography.labelMedium)
+                        val searchable = sources.filter { it.supports("search@1", "searchSongs") }
+                        Text(when {
+                            registration.checking -> "正在初始化音乐音源…"
+                            sources.isEmpty() -> "没有已注册音源，请检查插件管理"
+                            searchable.isEmpty() -> "当前仅有非搜索音源，请安装支持搜索的平台插件"
+                            else -> "搜索音源：" + searchable.joinToString { it.name }
+                        }, style=MaterialTheme.typography.labelMedium)
+                        if (registration.failures.isNotEmpty()) Text("部分插件初始化失败，请在插件管理查看详情", color=MaterialTheme.colorScheme.error)
                         LazyColumn { items(songs) { song ->
                             SongRow(song,{play(song)},{setFavorite(song, true)}, addToPlaylist = { playlistSong = song }, download = { download(song) }, enqueue = { play(song, enqueue = true) })
                         } }
@@ -654,6 +672,7 @@ class MainActivity : ComponentActivity() {
                     }
                     2 -> {
                         Text("插件管理",style=MaterialTheme.typography.titleLarge)
+                        TextButton(enabled = !registration.checking && !busy, onClick = { registrationRevision++ }) { Text("重新检测音源") }
                         Button(enabled=!busy,onClick={pending=registry.sample()}){Text("启用 iTunes 试听示例")}
                         OutlinedButton(enabled=!busy,onClick={importer.launch(arrayOf("*/*"))}){Text("导入 .codaplugin")}
                         OutlinedButton(enabled=!busy,onClick={lxImporter.launch(arrayOf("*/*"))}){Text("导入洛雪 .js 音源")}
@@ -693,7 +712,24 @@ class MainActivity : ComponentActivity() {
                             }
                             items(installed, key = { it.plugin.id }) { item ->
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(item.plugin.id, Modifier.weight(1f))
+                                    Column(Modifier.weight(1f)) {
+                                        val actual = sources.filter { it.plugin.id == item.plugin.id }
+                                        Text(actual.joinToString { it.name }.ifBlank { item.plugin.id })
+                                        Text(when {
+                                            !item.enabled -> "已停用"
+                                            registration.checking -> "正在初始化"
+                                            actual.isEmpty() -> "未注册音源"
+                                            else -> actual.joinToString("；") { source ->
+                                                source.name + "：" + listOfNotNull(
+                                                    "搜索".takeIf { source.supports("search@1", "searchSongs") },
+                                                    "发现".takeIf { source.capabilities.any { it in setOf("recommendations@1", "explore@1", "coda.charts@1", "coda.home@1") } },
+                                                    "播放".takeIf { source.supports("playback.audio@1", "getAudioSource") },
+                                                    "歌词".takeIf { source.supports("lyrics@1", "getLyrics") }
+                                                ).joinToString(" / ").ifBlank { "其他能力" }
+                                            }
+                                        }, style=MaterialTheme.typography.labelSmall)
+                                        registration.failures[item.plugin.id]?.let { Text(it, color=MaterialTheme.colorScheme.error, style=MaterialTheme.typography.labelSmall) }
+                                    }
                                     if (registry.canExport(item.plugin.id)) {
                                         TextButton(enabled = !busy && exportPluginId == null, onClick = {
                                             exportPluginId = item.plugin.id

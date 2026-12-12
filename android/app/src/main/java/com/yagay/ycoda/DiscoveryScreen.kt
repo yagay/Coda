@@ -16,7 +16,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private data class Shelf(val id: String, val title: String)
-private data class Feed(val songs: List<JSONObject>, val charts: List<JSONObject>, val shelves: List<Shelf>)
+private data class Feed(val songs: List<JSONObject>, val charts: List<JSONObject>, val shelves: List<Shelf>,
+    val playlists: List<JSONObject> = emptyList(), val errors: List<String> = emptyList())
 private data class Listing(val title: String, val songs: List<JSONObject> = emptyList(), val playlists: List<JSONObject> = emptyList())
 
 @Composable
@@ -75,10 +76,10 @@ internal fun DiscoveryScreen(
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.weight(1f)) {
-            TextButton(enabled = !loading, onClick = { menu = true }) { Text(source.id) }
+            TextButton(enabled = !loading, onClick = { menu = true }) { Text(source.name) }
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
                 eligible.forEach { choice ->
-                    DropdownMenuItem(text = { Text("${choice.id} · ${choice.plugin.id}") }, onClick = {
+                    DropdownMenuItem(text = { Text("${choice.name} · ${choice.plugin.id}") }, onClick = {
                         selected = choice
                         menu = false
                     })
@@ -93,7 +94,8 @@ internal fun DiscoveryScreen(
     LazyColumn {
         if (listing == null) {
             val current = feed ?: return@LazyColumn
-            if (current.songs.isEmpty() && current.charts.isEmpty() && current.shelves.isEmpty()) {
+            if (current.errors.isNotEmpty()) item { Text(current.errors.joinToString("\n"), color = MaterialTheme.colorScheme.error) }
+            if (current.songs.isEmpty() && current.charts.isEmpty() && current.shelves.isEmpty() && current.playlists.isEmpty()) {
                 item { Text("当前音源未返回发现内容") }
             }
             if (current.shelves.isNotEmpty()) item { Text("探索", style = MaterialTheme.typography.titleLarge) }
@@ -104,6 +106,12 @@ internal fun DiscoveryScreen(
             items(current.charts) { chart ->
                 TextButton(enabled = !loading, onClick = { open { loadPlaylist(context, source, chart, true) } }) {
                     Text(chart.optString("title", chart.optString("id")))
+                }
+            }
+            if (current.playlists.isNotEmpty()) item { Text("推荐歌单", style = MaterialTheme.typography.titleLarge) }
+            items(current.playlists) { playlist ->
+                TextButton(enabled = !loading, onClick = { open { loadPlaylist(context, source, playlist, false) } }) {
+                    Text(playlist.optString("title", playlist.optString("id")))
                 }
             }
             if (current.songs.isNotEmpty()) item { Text("推荐歌曲", style = MaterialTheme.typography.titleLarge) }
@@ -121,22 +129,40 @@ internal fun DiscoveryScreen(
     }
 }
 
-private suspend fun discover(context: Context, source: PluginSource): Feed = coroutineScope {
+private suspend fun discover(context: Context, source: PluginSource): Feed {
     val host = PluginHost(context, source.plugin)
-    val songs = async {
-        val recommended = optionalArray(host, source, "recommendations@1", "getRecommendedSongs")
-        val daily = if (recommended.isEmpty()) optionalArray(host, source, "recommendations@1", "getDailySongs") else recommended
-        val home = if (daily.isEmpty()) optionalArray(host, source, "coda.home@1", "getHomeSongs", JSONArray().put(0)) else daily
-        home.map(source::identify)
-    }
-    val charts = async { optionalArray(host, source, "coda.charts@1", "getToplists") }
-    val shelves = async {
-        optionalArray(host, source, "explore@1", "getShelves").mapNotNull { entry ->
-            val id = entry.optString("id")
-            id.takeIf(String::isNotBlank)?.let { Shelf(id, entry.optString("title", id)) }
+    val errors = mutableListOf<String>()
+    suspend fun call(capability: String, member: String, args: JSONArray = JSONArray()): Any? {
+        if (!source.supports(capability, member)) return null
+        return try { host.invoke(capability, member, args, source.id) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (failure: Exception) {
+            errors.add(member + "：" + (failure.message ?: "加载失败").take(180))
+            null
         }
     }
-    Feed(songs.await(), charts.await(), shelves.await())
+    val songs = mutableListOf<JSONObject>()
+    val playlists = mutableListOf<JSONObject>()
+    val blocks = objects(source.value("coda.home@1", "blocks") as? JSONArray)
+    val home = call("coda.home@1", "getHomeFeed", JSONArray().put(false)) as? JSONObject
+    if (home != null) for (block in blocks) {
+        val items = objects(home.optJSONArray(block.optString("slot")))
+        when (block.optString("layout")) {
+            "songs" -> songs.addAll(items)
+            "playlists" -> playlists.addAll(items)
+        }
+    }
+    if (songs.isEmpty()) songs.addAll(objects(call("recommendations@1", "getRecommendedSongs") as? JSONArray))
+    if (songs.isEmpty()) songs.addAll(objects(call("recommendations@1", "getDailySongs") as? JSONArray))
+    if (songs.isEmpty()) songs.addAll(objects(call("coda.home@1", "getHomeSongs", JSONArray().put(0)) as? JSONArray))
+    if (playlists.isEmpty()) playlists.addAll(objects(call("recommendations@1", "getRecommendedCollections", JSONArray().put(30)) as? JSONArray))
+    val charts = objects(call("coda.charts@1", "getToplists") as? JSONArray)
+    val shelves = (call("explore@1", "getShelves") as? JSONArray ?: source.value("explore@1", "shelves") as? JSONArray)
+    return Feed(songs.map(source::identify).distinctBy(::songIdentity), charts,
+        objects(shelves).mapNotNull { entry ->
+            val id = entry.optString("id")
+            id.takeIf(String::isNotBlank)?.let { Shelf(id, entry.optString("title", id)) }
+        }, playlists.distinctBy { it.optString("id") }, errors)
 }
 
 private suspend fun loadShelf(context: Context, source: PluginSource, shelf: Shelf): Listing {
@@ -164,7 +190,7 @@ private suspend fun optionalArray(
     member: String,
     args: JSONArray = JSONArray()
 ): List<JSONObject> {
-    if (capability !in source.capabilities) return emptyList()
+    if (!source.supports(capability, member)) return emptyList()
     return try {
         objects(host.invoke(capability, member, args, source.id) as? JSONArray)
     } catch (cancelled: CancellationException) {
