@@ -11,10 +11,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -97,7 +101,11 @@ class MainActivity : ComponentActivity() {
                     save("history", history)
                     lyrics = emptyList()
                     runCatching { PluginHost(this@MainActivity,p).invoke("lyrics@1","getLyrics",JSONArray().put(song)) as? JSONObject }
-                        .getOrNull()?.let { lyrics = Lyrics.parseLrc(it.optString("lrc")) }
+                        .getOrNull()?.let { result ->
+                            val main = result.optJSONObject("main")
+                            val format = main?.takeUnless { it.optBoolean("encrypted") }?.optString("format").orEmpty()
+                            lyrics = Lyrics.parse(result.optString("lrc"), format, main?.optString("text").orEmpty())
+                        }
                 } catch (e: Exception) { error = e.message ?: "播放失败" } finally { busy = false }
             }
         }
@@ -105,7 +113,7 @@ class MainActivity : ComponentActivity() {
             while (true) {
                 controller?.let { playing = it.isPlaying; title = it.mediaMetadata.title?.toString() ?: ""; position = it.currentPosition.coerceAtLeast(0); duration = it.duration.coerceAtLeast(0)
                     it.playerError?.let { e -> error = e.message ?: "播放错误" } }
-                delay(350)
+                delay(if (tab == 3 && playing) 50 else 350)
             }
         }
         pending?.let { candidate ->
@@ -159,12 +167,32 @@ class MainActivity : ComponentActivity() {
                         Slider(value=if(duration>0)position.toFloat().coerceIn(0f,duration.toFloat()) else 0f,onValueChange={controller?.seekTo(it.toLong())},valueRange=0f..duration.coerceAtLeast(1).toFloat())
                         Text(format(position)+" / "+format(duration))
                         Button(onClick={controller?.let{if(it.isPlaying)it.pause()else it.play()}}){Text(if(playing)"暂停" else "播放")}
-                        LazyColumn { items(lyrics) { line -> Text(line.text,Modifier.fillMaxWidth().clickable{controller?.seekTo(line.timeMs)}.padding(8.dp),color=if(position>=line.timeMs && lyrics.getOrNull(Lyrics.active(lyrics,position))==line) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface) } }
+                        val activeLine = Lyrics.active(lyrics, position)
+                        LazyColumn {
+                            itemsIndexed(lyrics) { index, line ->
+                                LyricRow(line, position, index == activeLine) { controller?.seekTo(line.timeMs) }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+    @Composable private fun LyricRow(line: LyricLine, position: Long, active: Boolean, seek: () -> Unit) {
+        val colors = MaterialTheme.colorScheme
+        val text = buildAnnotatedString {
+            when {
+                !active -> append(line.text)
+                line.words.isEmpty() -> withStyle(SpanStyle(color = colors.primary)) { append(line.text) }
+                else -> line.words.forEach { word ->
+                    val color = if (position >= word.startMs) colors.primary else colors.onSurfaceVariant
+                    withStyle(SpanStyle(color = color)) { append(word.text) }
+                }
+            }
+        }
+        Text(text, Modifier.fillMaxWidth().clickable(onClick = seek).padding(8.dp), color = colors.onSurface)
+    }
+
     @Composable private fun SongRow(song:JSONObject,play:()->Unit,favorite:()->Unit,action:String="收藏") {
         Row(Modifier.fillMaxWidth().clickable(onClick=play).padding(vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
             AsyncImage(model=song.optString("coverUrl"),contentDescription=null,modifier=Modifier.size(52.dp))
