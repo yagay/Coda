@@ -69,6 +69,7 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.84")
     implementation("com.google.zxing:core:3.5.4")
+    implementation("androidx.webkit:webkit:1.15.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
 }

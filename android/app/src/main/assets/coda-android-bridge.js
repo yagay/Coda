@@ -23,6 +23,28 @@ function androidBridge(transport, setup) {
     if (reply.error) throw Object.assign(new Error(reply.error.message), reply.error);
     return reply.value;
   }
+  function asyncRequest(method, id, args) {
+    if (method === 'files.read') {
+      const [handle, offset, requested] = args;
+      const length = requested === -1 ? 4000000 : Math.min(requested, 16000000);
+      if (length <= 4000000) return request(method, [handle, offset, length]);
+      const result = new Uint8Array(length);
+      let count = 0;
+      while (count < length) {
+        const size = Math.min(2000000, length - count);
+        const part = request(method, [handle, offset + count, size]);
+        result.set(part, count);
+        count += part.length;
+        if (part.length < size) break;
+      }
+      return count === length ? result : result.slice(0, count);
+    }
+    const response = request(method, args);
+    if (method === 'net.upload' && response && response.bytesSent >= 0) {
+      globalThis.__coda_progress__(id, response.bytesSent, response.bytesSent);
+    }
+    return response;
+  }
   setup.device = Object.freeze(setup.device);
   const native = {
     setup,
@@ -34,7 +56,7 @@ function androidBridge(transport, setup) {
       return request(method, args);
     },
     async(method, id, args) {
-      Promise.resolve().then(() => request(method, args)).then(
+      Promise.resolve().then(() => asyncRequest(method, id, args)).then(
         value => globalThis.__coda_settle__(id, true, value),
         error => globalThis.__coda_settle__(id, false, error)
       );

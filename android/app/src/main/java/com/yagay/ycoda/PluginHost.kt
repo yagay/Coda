@@ -3,6 +3,8 @@ package com.yagay.ycoda
 import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -12,6 +14,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.Buffer
 import org.json.JSONArray
@@ -51,6 +54,15 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
     private val secrets = PluginSecrets(context, plugin)
 
     suspend fun invoke(capability: String, member: String, args: JSONArray, source: String = plugin.source): Any? =
+        evaluate(capability, member, args, source, null)
+
+    internal suspend fun uploadCloudAudio(source: String, file: PluginFile) {
+        require(plugin.allowed("files.pick")) { "插件未声明文件访问权限" }
+        require(plugin.allowed("net")) { "插件未声明联网权限" }
+        evaluate("coda.cloud@1", "uploadCloudFile", JSONArray().put(file.handle), source, file)
+    }
+
+    private suspend fun evaluate(capability: String, member: String, args: JSONArray, source: String, file: PluginFile?): Any? =
         withContext(Dispatchers.IO) {
             fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
             val sources = JSONObject()
@@ -95,28 +107,77 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 appendLine("finally { globalThis.__coda_deactivate__(); }")
                 appendLine("})()")
             }
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS.toLong())
+            val timeout = if (file != null || plugin.allowed("ui.web") || plugin.allowed("files.pick")) 120_000 else TIMEOUT_MS
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.toLong())
+            val files = linkedMapOf<String, PluginFile>()
+            if (file != null) files[file.handle] = file
             val bridge = QuickJs.Bridge { call ->
                 try {
                     val request = JSONArray(call)
-                    JSONObject().put("value", dispatch(request.getString(0), request.getJSONArray(1), deadline)).toString()
+                    val method = request.getString(0)
+                    val arguments = request.getJSONArray(1)
+                    JSONObject().put("value", dispatch(method, arguments, deadline, files)).toString()
                 } catch (error: Exception) {
                     JSONObject().put("error", JSONObject().put("code", "host")
                         .put("message", error.message ?: "Host operation failed")).toString()
                 }
             }
-            val result = JSONObject(QuickJs.evaluate(script, bridge, TIMEOUT_MS))
+            val result = JSONObject(QuickJs.evaluate(script, bridge, timeout))
             if (result.has("error")) error(result.getString("error"))
             result.opt("value")
         }
 
-    private fun dispatch(method: String, args: JSONArray, deadline: Long): Any? = when (method) {
+    private fun dispatch(method: String, args: JSONArray, deadline: Long, files: MutableMap<String, PluginFile>): Any? = when (method) {
         "sources.register", "log" -> JSONObject.NULL
         "timer.wait" -> {
             Thread.sleep(minOf(args.getLong(0).coerceAtLeast(0), remaining(deadline)))
             JSONObject.NULL
         }
         "net.fetch" -> fetch(args.getJSONObject(0), args.opt(1), deadline)
+        "ui.webSession" -> {
+            check(plugin.allowed("ui.web")) { "插件未声明网页验证权限" }
+            val activity = context as? android.app.Activity ?: error("网页验证需要前台窗口")
+            runBlocking { PluginWebSession(activity, plugin.id, ::allowedHost).open(args.getJSONObject(0), remaining(deadline)) }
+        }
+        "ui.openExternal" -> {
+            val activity = context as? android.app.Activity ?: error("打开网页需要前台窗口")
+            runBlocking { PluginWebSession(activity, plugin.id, ::allowedHost).openExternal(args.getString(0), remaining(deadline)) }
+            JSONObject.NULL
+        }
+        "ui.toast" -> {
+            val message = "${plugin.id} · " + args.getString(0).take(160)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(context.applicationContext, message, android.widget.Toast.LENGTH_SHORT).show()
+            }
+            JSONObject.NULL
+        }
+        "files.pick" -> {
+            check(plugin.allowed("files.pick")) { "插件未声明文件访问权限" }
+            check(files.size < 16) { "插件调用已达到文件句柄上限" }
+            val screen = context as? MainActivity ?: error("文件选择需要前台窗口")
+            val formats = args.optJSONObject(0)?.optJSONArray("types") ?: JSONArray()
+            val mimeTypes = (0 until minOf(formats.length(), 32)).mapNotNull { i ->
+                val type = formats.getString(i).lowercase(Locale.ROOT).trim()
+                if ('/' in type) type else android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(type.trimStart('.'))
+            }.distinct().ifEmpty { listOf("*/*") }.toTypedArray()
+            val uri = runBlocking { withTimeout(remaining(deadline)) { screen.pickPluginFile(mimeTypes) } }
+            uri?.let { PluginFile(context.contentResolver, it).also { selected -> files[selected.handle] = selected }.handle } ?: JSONObject.NULL
+        }
+        "files.describe" -> getFile(files, args.getString(0)).let { selected ->
+            JSONObject().put("name", selected.name).put("extension", selected.name.substringAfterLast('.', ""))
+                .put("size", selected.size).put("md5", selected.md5 { remaining(deadline) })
+                .put("isAudio", selected.mediaType?.startsWith("audio/") == true).also { selected.addMetadata(context, it) }
+        }
+        "files.read" -> binary(getFile(files, args.getString(0)).read(args.optLong(1), args.optLong(2, 4_000_000)))
+        "net.upload" -> {
+            val options = args.getJSONObject(0)
+            val selected = getFile(files, options.getString("file"))
+            val headers = options.getJSONObject("headers")
+            val type = headers.keys().asSequence().firstOrNull { it.equals("content-type", true) }
+                ?.let { headers.getString(it) } ?: selected.mediaType
+            val upload = selected.requestBody(options.optLong("offset"), options.optLong("length", -1), type?.toMediaTypeOrNull())
+            fetch(options, null, deadline, upload)
+        }
         "url.parse" -> parseUrl(args.getString(0), args.optString(1).takeUnless { args.isNull(1) })
         "cookies.list" -> {
             check(plugin.allowed("net"))
@@ -205,11 +266,8 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
         }
         "random" -> binary(ByteArray(args.getInt(0).also { require(it in 0..65536) }).also(SecureRandom()::nextBytes))
         "uuid" -> UUID.randomUUID().toString()
-        "decrypt.schemes" -> JSONObject().put("audio", JSONArray()).put("lyrics", JSONArray(listOf("krc", "lrcx")))
-        "decrypt.lyrics" -> {
-            require(args.getString(0) == "krc") { "Unsupported lyric container" }
-            PluginLyrics.decryptKrc(args.getString(1))
-        }
+        "decrypt.schemes" -> JSONObject().put("audio", JSONArray()).put("lyrics", JSONArray(listOf("qrc", "krc", "lrcx")))
+        "decrypt.lyrics" -> PluginLyrics.decrypt(args.getString(0), args.getString(1))
         "decrypt.lrcxFactors" -> PluginLyrics.factors(args.getString(0))
         "decrypt.lrcxTiming" -> PluginLyrics.timing(args.getLong(0), args.getLong(1), args.getInt(2))?.let { (start, duration) ->
             JSONObject().put("start", start).put("duration", duration)
@@ -217,15 +275,21 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
         else -> error("Unsupported plugin host operation: $method")
     }
 
-    private fun fetch(options: JSONObject, body: Any?, deadline: Long): JSONObject {
+    private fun getFile(files: Map<String, PluginFile>, handle: String): PluginFile {
+        check(plugin.allowed("files.pick")) { "插件未声明文件访问权限" }
+        return requireNotNull(files[handle]) { "文件未获授权或句柄已过期" }
+    }
+
+    private fun fetch(options: JSONObject, body: Any?, deadline: Long, upload: RequestBody? = null): JSONObject {
         check(plugin.allowed("net")) { "Plugin did not request network access" }
         var target = options.getString("url").toHttpUrl()
         var method = options.getString("method")
         var payload = body?.takeUnless { it == JSONObject.NULL }?.let(::bytes)
         val headers = options.getJSONObject("headers")
         val redirect = options.optString("redirect", "follow")
-        val timeout = options.optLong("timeout").takeIf { it > 0 } ?: 15_000L
-        val requestDeadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.coerceAtMost(15_000L)))
+        val limit = if (upload == null) 15_000L else 90_000L
+        val timeout = options.optLong("timeout").takeIf { it > 0 } ?: limit
+        val requestDeadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.coerceAtMost(limit)))
         val firstHost = target.host
         for (hop in 0..5) {
             require(target.isHttps && target.port == 443 && target.username.isEmpty() && target.password.isEmpty() &&
@@ -248,7 +312,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
             }
             val contentType = headers.keys().asSequence().firstOrNull { it.equals("content-type", true) }
                 ?.let { headers.getString(it).toMediaTypeOrNull() }
-            val requestBody = when (method) {
+            val requestBody = upload ?: when (method) {
                 "GET", "HEAD" -> null
                 "POST", "PUT", "PATCH" -> (payload ?: byteArrayOf()).toRequestBody(contentType)
                 else -> payload?.toRequestBody(contentType)
@@ -260,6 +324,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 if (useCookies) Cookie.parseAll(target, response.headers).forEach(::saveCookie)
                 val location = response.header("Location")
                 if (location != null && response.code in redirectCodes && redirect != "manual") {
+                    check(upload == null) { "插件上传地址重定向已拒绝" }
                     check(redirect == "follow" && hop < 5) { "Redirect rejected" }
                     target = target.resolve(location) ?: error("Invalid redirect URL")
                     if (response.code in setOf(301, 302, 303) && method != "HEAD") {
@@ -274,6 +339,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                     return JSONObject().put("status", response.code).put("statusText", response.message)
                         .put("url", response.request.url.toString()).put("redirected", hop > 0)
                         .put("headers", responseHeaders).put("setCookies", JSONArray(response.headers.values("Set-Cookie")))
+                        .put("bytesSent", upload?.contentLength() ?: -1)
                         .put("body", binary(response.body?.byteStream()?.let(::boundedRead) ?: byteArrayOf()))
                 }
             }

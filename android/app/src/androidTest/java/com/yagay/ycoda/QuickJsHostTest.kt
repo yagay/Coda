@@ -1,19 +1,27 @@
 package com.yagay.ycoda
 
 import android.content.ComponentName
+import android.content.ContentValues
 import android.net.Uri
+import android.provider.MediaStore
+import android.webkit.CookieManager
+import android.webkit.WebView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.session.MediaBrowser
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
@@ -22,6 +30,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -122,6 +132,91 @@ class QuickJsHostTest {
         assertEquals("most-played", result.getJSONObject(0).getString("id"))
     }
 
+    @Test fun importedLxScriptResolvesPlayUrlAndLyrics() = runBlocking {
+        val text = """
+            const {on, send, EVENT_NAMES, utils} = globalThis.lx;
+            on(EVENT_NAMES.request, async ({source, action, info}) => {
+                if (source !== 'wy' || info.musicInfo.songmid !== '123') throw new Error('unexpected track');
+                if (action === 'musicUrl') {
+                    if (info.type !== '128k' || utils.buffer.bufToString(utils.buffer.from('音乐')) !== '音乐') throw new Error('invalid LX bridge');
+                    return 'https://example.com/audio.mp3';
+                }
+                return {lyric: '[00:01]测试'};
+            });
+            send(EVENT_NAMES.inited, {sources: {wy: {type: 'music', actions: ['musicUrl','lyric'], qualitys: ['128k']}}});
+        """.trimIndent()
+        val artifact = LxSource.archive(context, text, "example.com")
+        val plugin = PluginRegistry(context).inspect(artifact.inputStream()).plugin
+        val song = checkNotNull(LxSource.track(JSONObject().put("id", "123"), "netease"))
+        val host = PluginHost(context, plugin)
+        val source = host.invoke("playback.audio@1", "getAudioSource", JSONArray().put(song).put("standard")) as JSONObject
+        val lyrics = host.invoke("lyrics@1", "getLyrics", JSONArray().put(song)) as JSONObject
+        assertEquals("https://example.com/audio.mp3", source.getString("url"))
+        assertEquals("[00:01]测试", lyrics.getString("lrc"))
+    }
+
+    @Test fun cloudFileBridgeReadsOnlySelectedHandleAndSlice() = runBlocking {
+        val resolver = context.contentResolver
+        val uri = checkNotNull(resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "ycoda-cloud-test.bin")
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+        }))
+        try {
+            checkNotNull(resolver.openOutputStream(uri)).use { it.write("abcdef".encodeToByteArray()) }
+            val script = """
+                module.exports.activate = coda => coda.sources.register({
+                  id: "test", capabilities: {"coda.cloud@1": {
+                    async uploadCloudFile(handle) {
+                      const info = await coda.files.describe(handle);
+                      const bytes = await coda.files.read(handle, 2, 3);
+                      if (info.size !== 6 || info.md5 !== "e80b5017098950fc58aad83c8c14978e") throw new Error("metadata");
+                      if (coda.codec.utf8.decode(bytes) !== "cde") throw new Error("slice");
+                      try { await coda.files.read("invalid", 0, 1); } catch (_) { return; }
+                      throw new Error("foreign handle was accepted");
+                    }
+                  }}
+                });
+            """.trimIndent()
+            val manifest = JSONObject("""{"id":"file-test","permissions":["files.pick","net"],"sources":[{"id":"test","requires":["coda.cloud@1"]}]}""")
+            val plugin = PluginPackage(manifest, script, JSONObject())
+            PluginHost(context, plugin).uploadCloudAudio("test", PluginFile(resolver, uri))
+        } finally {
+            resolver.delete(uri, null, null)
+        }
+    }
+
+    @Test fun webVerificationProfileKeepsCookiesOutOfDefaultProfile() = runBlocking {
+        assumeTrue(callOnMain {
+            WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) &&
+                WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)
+        })
+        val name = "ycoda-profile-test-" + UUID.randomUUID()
+        val url = "https://ycoda-test.invalid/"
+        val written = CompletableFuture<Boolean>()
+        val view = callOnMain {
+            WebView(context).also {
+                WebViewCompat.setProfile(it, name)
+                ProfileStore.getInstance().getOrCreateProfile(name).cookieManager
+                    .setCookie(url, "ycodaTest=isolated; Secure; Path=/") { accepted -> written.complete(accepted) }
+            }
+        }
+        try {
+            assertTrue(written.get(10, TimeUnit.SECONDS))
+            callOnMain {
+                val privateCookies = ProfileStore.getInstance().getOrCreateProfile(name).cookieManager.getCookie(url)
+                assertTrue(privateCookies.orEmpty().contains("ycodaTest=isolated"))
+                assertTrue(CookieManager.getInstance().getCookie(url).orEmpty().isEmpty())
+            }
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                view.destroy()
+                val profile = ProfileStore.getInstance().getOrCreateProfile(name)
+                clearPluginWebProfile(profile)
+                assertTrue(profile.cookieManager.getCookie(url).orEmpty().isEmpty())
+            }
+        }
+    }
+
     @Test fun savedAccountIsRestoredInsideTheCapabilityRuntime() = runBlocking {
         val manifest = JSONObject("""{"id":"auth-test","sources":[{"id":"test","requires":["auth@1","lyrics@1"]}]}""")
         val script = """
@@ -191,9 +286,73 @@ class QuickJsHostTest {
         }
     }
 
-    private fun waveFixture(): ByteArray {
+    @Test fun fixedAutoMixHandsOffToTheAlreadyPlayingSecondTrack() {
+        val prefs = context.getSharedPreferences("automix", android.content.Context.MODE_PRIVATE)
+        val wasEnabled = prefs.getBoolean("enabled", false)
+        val originalDuration = prefs.getInt("seconds", 8)
+        val wasBeatAligned = prefs.getBoolean("beatAlignment", true)
+        prefs.edit().putBoolean("enabled", true).putInt("seconds", 3).putBoolean("beatAlignment", false).commit()
+        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+        val connection = MediaController.Builder(context, token).buildAsync()
+        val controller = connection.get(10, TimeUnit.SECONDS)
+        val fixture = File.createTempFile("ycoda-automix", ".wav", context.cacheDir)
+        try {
+            fixture.writeBytes(waveFixture(6))
+            val uri = Uri.fromFile(fixture)
+            callOnMain {
+                controller.setMediaItems(listOf(
+                    MediaItem.Builder().setUri(uri).setMediaId("fade-out").build(),
+                    MediaItem.Builder().setUri(uri).setMediaId("fade-in").build()
+                ))
+                controller.prepare()
+                controller.play()
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+            while (System.nanoTime() < deadline) {
+                val position = callOnMain {
+                    if (controller.currentMediaItem?.mediaId == "fade-in") controller.currentPosition else null
+                }
+                if (position != null) {
+                    assertTrue("Second deck should already have played: position=$position", position >= 250)
+                    return
+                }
+                Thread.sleep(30)
+            }
+            error("Fixed AutoMix did not move to the second track")
+        } finally {
+            callOnMain {
+                controller.stop()
+                controller.clearMediaItems()
+                MediaController.releaseFuture(connection)
+            }
+            prefs.edit().putBoolean("enabled", wasEnabled).putInt("seconds", originalDuration)
+                .putBoolean("beatAlignment", wasBeatAligned).commit()
+            fixture.delete()
+        }
+    }
+
+    @Test fun beatAlignmentDecodesLocalPcmAndFindsTransition() = runBlocking {
+        val fixture = File.createTempFile("ycoda-beats", ".wav", context.cacheDir)
+        try {
+            val audio = ByteBuffer.wrap(waveFixture(16)).order(ByteOrder.LITTLE_ENDIAN)
+            val rate = 8_000
+            for (sample in 0 until 16 * rate) {
+                val phase = sample % (rate / 2)
+                if (phase in 720..799) audio.putShort(44 + sample * 2, 16_000)
+            }
+            fixture.writeBytes(audio.array())
+            val uri = Uri.fromFile(fixture)
+            val plan = checkNotNull(BeatAlignment.plan(context, uri, uri, 16_000, 3_000))
+            assertTrue(plan.startMs in 12_500..13_000)
+            assertTrue(plan.incomingMs in 70..110)
+        } finally {
+            fixture.delete()
+        }
+    }
+
+    private fun waveFixture(seconds: Int = 1): ByteArray {
         val sampleRate = 8_000
-        val dataSize = sampleRate * 2
+        val dataSize = sampleRate * 2 * seconds
         return ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".encodeToByteArray())
             putInt(36 + dataSize)

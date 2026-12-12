@@ -25,12 +25,14 @@ class PlaybackService : MediaLibraryService() {
     private var session: MediaLibrarySession? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val downloads by lazy { MusicDownloads(applicationContext) }
+    private var autoMix: FixedAutoMix? = null
     override fun onCreate() {
         super.onCreate()
         val player = ExoPlayer.Builder(this).build()
         player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
         player.setHandleAudioBecomingNoisy(true)
+        autoMix = FixedAutoMix(applicationContext, player)
         val intent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         session = MediaLibrarySession.Builder(this, player, LibraryCallback()).setSessionActivity(intent).build()
@@ -43,6 +45,8 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         scope.cancel()
+        autoMix?.release()
+        autoMix = null
         session?.let { it.player.release(); it.release() }
         session = null
         super.onDestroy()
