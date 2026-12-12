@@ -2,7 +2,7 @@ name: YCoda Android Debug
 on:
   push:
     branches: [android]
-    paths: ['android/**', '.github/workflows/android-debug.yml']
+    paths: ['android/**', '.github/workflows/android-debug.yml', 'Sources/Coda/Core/Plugins/PluginHostPreload.swift']
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platforms;android-37.0 build-tools;36.0.0'
+          packages: 'platforms;android-37.0 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.22.1'
       - run: gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace
         working-directory: android
       - uses: actions/upload-artifact@v4

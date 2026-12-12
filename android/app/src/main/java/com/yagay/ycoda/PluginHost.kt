@@ -1,119 +1,450 @@
 package com.yagay.ycoda
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.webkit.JavascriptInterface
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Cookie
+import okhttp3.HttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.security.MessageDigest
+import java.security.KeyFactory
+import java.security.SecureRandom
+import java.security.spec.MGF1ParameterSpec
+import java.security.spec.RSAPublicKeySpec
+import java.security.spec.X509EncodedKeySpec
+import java.math.BigInteger
+import java.util.Base64
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import java.util.zip.Deflater
+import java.util.zip.DeflaterOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
+import javax.crypto.Mac
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.OAEPParameterSpec
+import javax.crypto.spec.PSource
+import javax.crypto.spec.SecretKeySpec
 
-/** Limited host for preview/catalog plugins. Fail closed for unsupported operations. */
 class PluginHost(private val context: Context, private val plugin: PluginPackage) {
-    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .callTimeout(15, TimeUnit.SECONDS).build()
-    private val prefs = context.getSharedPreferences("plugin-" + plugin.id, Context.MODE_PRIVATE)
-    private val allowedHost: (String) -> Boolean = { host ->
-        plugin.hosts.any { pattern ->
-            val p = pattern.lowercase()
-            host.lowercase() == p || (p.startsWith("*.") && host.lowercase().endsWith(p.substring(1)))
-        }
-    }
-    private inner class Bridge(private val finish: (String) -> Unit) {
-        @JavascriptInterface fun fetch(url: String, init: String): String = try {
-            check(plugin.allowed("net"))
-            val options = JSONObject(init)
-            val target = url.toHttpUrl()
-            require(target.isHttps && target.port == 443 && target.username.isEmpty() && target.password.isEmpty() && allowedHost(target.host))
-            require(options.optString("method", "GET").uppercase() == "GET") { "Only GET is supported" }
-            val builder = target.newBuilder()
-            options.optJSONObject("query")?.let { q -> q.keys().forEach { builder.addQueryParameter(it, q.getString(it)) } }
-            client.newCall(Request.Builder().url(builder.build()).build()).execute().use { response ->
-                val input = response.body?.byteStream()
-                val output = java.io.ByteArrayOutputStream()
-                if (input != null) {
-                    val buf = ByteArray(8192)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        require(output.size() + n <= 4_000_000)
-                        output.write(buf, 0, n)
-                    }
-                }
-                JSONObject().put("status", response.code).put("body", output.toString("UTF-8")).toString()
+    private val storageId = plugin.id + (plugin.signerFingerprint?.let { "-$it" } ?: "")
+    private val prefs = context.getSharedPreferences("plugin-" + storageId, Context.MODE_PRIVATE)
+    private val cookiePrefs = context.getSharedPreferences("plugin-cookies-" + storageId, Context.MODE_PRIVATE)
+    private val secrets = PluginSecrets(context, plugin)
+
+    suspend fun invoke(capability: String, member: String, args: JSONArray, source: String = plugin.source): Any? =
+        withContext(Dispatchers.IO) {
+            fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
+            val sources = JSONObject()
+            val declared = plugin.manifest.getJSONArray("sources")
+            for (i in 0 until declared.length()) {
+                val source = declared.getJSONObject(i)
+                sources.put(source.getString("id"), source)
             }
-        } catch (e: Exception) { JSONObject().put("error", e.message ?: "Network error").toString() }
-        @JavascriptInterface fun get(key: String, fallback: String): String =
-            if (plugin.allowed("storage")) prefs.getString(key, fallback) ?: fallback else fallback
-        @JavascriptInterface fun set(key: String, value: String) {
-            if (plugin.allowed("storage") && key.length <= 128 && value.length <= 100_000 && prefs.all.size < 128) prefs.edit().putString(key, value).apply()
-        }
-        @JavascriptInterface fun complete(value: String) { finish(value.take(4_000_000)) }
-    }
-    @SuppressLint("SetJavaScriptEnabled")
-    suspend fun invoke(capability: String, member: String, args: JSONArray): Any? = withContext(Dispatchers.Main) {
-        val web = WebView(context.applicationContext)
-        try {
-            web.settings.javaScriptEnabled = true
-            web.settings.allowFileAccess = false
-            web.settings.allowContentAccess = false
-            web.settings.blockNetworkLoads = true
-            web.settings.domStorageEnabled = false
-            web.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
-                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
-                    WebResourceResponse("text/plain", "UTF-8", java.io.ByteArrayInputStream(byteArrayOf()))
+            require(sources.has(source)) { "Unknown plugin source: $source" }
+            val language = Locale.getDefault().toLanguageTag()
+            val setup = JSONObject()
+                .put("hostVersion", "0.1.0")
+                .put("pluginID", plugin.id)
+                .put("pluginVersion", plugin.manifest.optString("version", "1"))
+                .put("language", language)
+                .put("device", JSONObject().put("platform", "android").put("appVersion", "0.1.0")
+                    .put("language", language).put("osVersion", Build.VERSION.RELEASE).put("deviceId", deviceId()))
+                .put("locales", plugin.locales)
+                .put("sources", sources)
+            val script = buildString {
+                appendLine(asset("coda-android-bridge.js"))
+                appendLine("const codaCall = androidBridge(globalThis.__codaHost, JSON.parse(" + JSONObject.quote(setup.toString()) + "));")
+                appendLine("delete globalThis.__codaHost;")
+                appendLine(asset("coda-plugin-preload.js"))
+                appendLine("(async () => {")
+                appendLine("try {")
+                appendLine("(0, eval)(" + JSONObject.quote(plugin.script) + ");")
+                appendLine("await codaCall(globalThis.__coda_activate__);")
+                appendLine("const value = await codaCall(globalThis.__coda_invoke__, " +
+                    listOf(source, capability, member, args.toString()).joinToString(", ", transform = JSONObject::quote) + ");")
+                appendLine("return JSON.stringify({value: value ?? null});")
+                appendLine("} catch (error) { return JSON.stringify({error: String(error)}); }")
+                appendLine("finally { globalThis.__coda_deactivate__(); }")
+                appendLine("})()")
             }
-            val raw = withTimeout(25_000) {
-                suspendCancellableCoroutine<String> { cont ->
-                    val bridge = Bridge { value -> if (cont.isActive) cont.resume(value) }
-                    web.addJavascriptInterface(bridge, "Native")
-                    val js = """
-                    const registered = {};
-                    const module = {exports:{}}; const exports = module.exports;
-                    const strings = """ + plugin.strings.toString() + """;
-                    const coda = Object.freeze({
-                      version:"0.1.0", plugin:{id:""" + JSONObject.quote(plugin.id) + """,version:"1"},
-                      sources:{register(def){registered[def.id]=def; return {id:def.id,changed(){}}},error(code,message){return new Error(code+": "+(message||""))}},
-                      net:{async fetch(url,init={}){let r=JSON.parse(Native.fetch(String(url),JSON.stringify(init)));if(r.error)throw new Error(r.error);return {status:r.status,ok:r.status>=200&&r.status<300,text:async()=>r.body,json:async()=>JSON.parse(r.body)}}},
-                      storage:{get(k,f=null){return JSON.parse(Native.get(k,JSON.stringify(f)))},set(k,v){Native.set(k,JSON.stringify(v))}},
-                      device:{platform:"android",language:"zh-Hans",appVersion:"0.1.0"},
-                      i18n:{language:()=>"zh-Hans",text:k=>strings[k]||k},log:{debug(){},info(){},warn(){},error(){}}
-                    });
-                    (async()=>{try{
-                    """ + plugin.script + """
-                    await module.exports.activate(coda);
-                    let cap=registered[""" + JSONObject.quote(plugin.source) + """]?.capabilities[""" + JSONObject.quote(capability) + """];
-                    let fn=cap?.[""" + JSONObject.quote(member) + """];
-                    if(typeof fn!=="function")throw new Error("unsupported");
-                    let result=await fn.apply(cap,""" + args.toString() + """);
-                    Native.complete(JSON.stringify({value:result??null}));
-                    }catch(e){Native.complete(JSON.stringify({error:String(e)}))}})();
-                    """
-                    val html = "<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; form-action 'none'\"></head><body><script>" +
-                        js.replace("</script", "<\\/script", ignoreCase = true) + "</script></body></html>"
-                    web.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS.toLong())
+            val bridge = QuickJs.Bridge { call ->
+                try {
+                    val request = JSONArray(call)
+                    JSONObject().put("value", dispatch(request.getString(0), request.getJSONArray(1), deadline)).toString()
+                } catch (error: Exception) {
+                    JSONObject().put("error", JSONObject().put("code", "host")
+                        .put("message", error.message ?: "Host operation failed")).toString()
                 }
             }
-            val result = JSONObject(raw)
+            val result = JSONObject(QuickJs.evaluate(script, bridge, TIMEOUT_MS))
             if (result.has("error")) error(result.getString("error"))
             result.opt("value")
-        } finally {
-            web.removeJavascriptInterface("Native")
-            web.stopLoading()
-            web.destroy()
         }
+
+    private fun dispatch(method: String, args: JSONArray, deadline: Long): Any? = when (method) {
+        "sources.register", "log" -> JSONObject.NULL
+        "timer.wait" -> {
+            Thread.sleep(minOf(args.getLong(0).coerceAtLeast(0), remaining(deadline)))
+            JSONObject.NULL
+        }
+        "net.fetch" -> fetch(args.getJSONObject(0), args.opt(1), deadline)
+        "url.parse" -> parseUrl(args.getString(0), args.optString(1).takeUnless { args.isNull(1) })
+        "cookies.list" -> {
+            check(plugin.allowed("net"))
+            val domain = if (args.isNull(0)) null else args.getString(0).trimStart('.')
+            JSONArray(cookies().filter { domain == null || it.domain.equals(domain, true) }.map { cookie ->
+                JSONObject().put("name", cookie.name).put("value", cookie.value).put("domain", cookie.domain)
+                    .put("path", cookie.path).put("expires", if (cookie.persistent) cookie.expiresAt else JSONObject.NULL)
+            })
+        }
+        "cookies.set" -> {
+            check(plugin.allowed("net"))
+            val data = args.getJSONObject(0)
+            val domain = data.getString("domain").trimStart('.')
+            require(allowedHost(domain.lowercase(Locale.ROOT)))
+            val builder = Cookie.Builder().name(data.getString("name")).value(data.optString("value"))
+                .domain(domain).path(data.optString("path", "/")).secure()
+            if (!data.isNull("expires")) builder.expiresAt(data.getLong("expires"))
+            saveCookie(builder.build())
+            JSONObject.NULL
+        }
+        "cookies.remove" -> {
+            check(plugin.allowed("net"))
+            val name = args.optString(0).takeUnless { args.isNull(0) }
+            val domain = args.optString(1).takeUnless { args.isNull(1) }?.trimStart('.')
+            val edit = cookiePrefs.edit()
+            cookies().filter { (name == null || it.name == name) && (domain == null || it.domain.equals(domain, true)) }
+                .forEach { edit.remove(cookieKey(it)) }
+            edit.apply()
+            JSONObject.NULL
+        }
+        "multipart" -> multipart(args.getJSONArray(0))
+        "storage.get" -> if (plugin.allowed("storage")) {
+            val key = args.getString(0)
+            if (key.startsWith("__coda.")) null else prefs.getString(key, null)?.let { JSONTokener(it).nextValue() }
+        } else null
+        "storage.set" -> {
+            val key = args.getString(0)
+            val value = if (args.isNull(1)) null else args.getString(1)
+            if (plugin.allowed("storage") && !key.startsWith("__coda.") && key.length <= 128 &&
+                (value == null || (value.length <= 100_000 && (prefs.contains(key) || prefs.all.size < 128)))) {
+                prefs.edit().putString(key, value).apply()
+            }
+            JSONObject.NULL
+        }
+        "storage.keys" -> JSONArray(if (plugin.allowed("storage")) prefs.all.keys.filterNot { it.startsWith("__coda.") }.sorted() else emptyList())
+        "secrets.get" -> secrets.get(args.getString(0)) ?: JSONObject.NULL
+        "secrets.set" -> {
+            secrets.set(args.getString(0), args.optString(1).takeUnless { args.isNull(1) })
+            JSONObject.NULL
+        }
+        "secrets.legacy" -> JSONObject.NULL
+        "utf8.encode" -> binary(args.getString(0).encodeToByteArray())
+        "latin1.encode" -> binary(latin1(args.getString(0)))
+        "text.decode" -> bytes(args.get(0)).toString(charset(args.getString(1).trim('"', '\'')))
+        "atob" -> Base64.getDecoder().decode(args.getString(0).filterNot(Char::isWhitespace)).toString(Charsets.ISO_8859_1)
+        "btoa" -> Base64.getEncoder().encodeToString(latin1(args.getString(0)))
+        "base64.encode" -> if (args.optBoolean(1)) Base64.getUrlEncoder().withoutPadding().encodeToString(bytes(args.get(0)))
+            else Base64.getEncoder().encodeToString(bytes(args.get(0)))
+        "base64.decode" -> {
+            val text = args.getString(0).filterNot(Char::isWhitespace)
+            binary(Base64.getUrlDecoder().decode(text.replace('+', '-').replace('/', '_')))
+        }
+        "hex.encode" -> bytes(args.get(0)).toHexString()
+        "hex.decode" -> binary(args.getString(0).hexToByteArray())
+        "bytes.concat" -> {
+            val output = ByteArrayOutputStream()
+            val parts = args.getJSONArray(0)
+            for (i in 0 until parts.length()) {
+                val part = bytes(parts.get(i))
+                require(output.size() + part.size <= MAX_BYTES)
+                output.write(part)
+            }
+            binary(output.toByteArray())
+        }
+        "zlib.inflate" -> binary(inflate(bytes(args.get(0)), args.getString(1)))
+        "zlib.deflate" -> binary(deflate(bytes(args.get(0)), args.getString(1)))
+        "hash" -> binary(MessageDigest.getInstance(hashName(args.getString(0))).digest(bytes(args.get(1))))
+        "cipher" -> binary(cipher(args.getJSONObject(0)))
+        "rsa" -> binary(rsa(bytes(args.get(0)), args.getString(1), args.getString(2)))
+        "hmac" -> {
+            val algorithm = "Hmac" + hashName(args.getString(0)).replace("-", "")
+            val key = bytes(args.get(1))
+            val mac = Mac.getInstance(algorithm)
+            mac.init(SecretKeySpec(if (key.isEmpty()) byteArrayOf(0) else key, algorithm))
+            binary(mac.doFinal(bytes(args.get(2))))
+        }
+        "random" -> binary(ByteArray(args.getInt(0).also { require(it in 0..65536) }).also(SecureRandom()::nextBytes))
+        "uuid" -> UUID.randomUUID().toString()
+        "decrypt.schemes" -> JSONObject().put("audio", JSONArray()).put("lyrics", JSONArray())
+        else -> error("Unsupported plugin host operation: $method")
+    }
+
+    private fun fetch(options: JSONObject, body: Any?, deadline: Long): JSONObject {
+        check(plugin.allowed("net")) { "Plugin did not request network access" }
+        var target = options.getString("url").toHttpUrl()
+        var method = options.getString("method")
+        var payload = body?.takeUnless { it == JSONObject.NULL }?.let(::bytes)
+        val headers = options.getJSONObject("headers")
+        val redirect = options.optString("redirect", "follow")
+        val timeout = options.optLong("timeout").takeIf { it > 0 } ?: 15_000L
+        val requestDeadline = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.coerceAtMost(15_000L)))
+        val firstHost = target.host
+        for (hop in 0..5) {
+            require(target.isHttps && target.port == 443 && target.username.isEmpty() && target.password.isEmpty() &&
+                allowedHost(target.host)) { "Undeclared HTTPS host: ${target.host}" }
+            val request = Request.Builder().url(target)
+            headers.keys().forEach { key ->
+                val lower = key.lowercase(Locale.ROOT)
+                if (lower !in transportHeaders && (target.host == firstHost || lower !in privateHeaders)) {
+                    request.header(key, headers.getString(key))
+                }
+            }
+            options.optString("userAgent").takeIf { it.isNotBlank() && it != "null" }?.let {
+                if (request.build().header("User-Agent") == null) request.header("User-Agent", it)
+            }
+            val useCookies = options.optBoolean("cookies", true)
+            if (useCookies && request.build().header("Cookie") == null) {
+                val cookieHeader = cookies().filter { it.matches(target) }.sortedByDescending { it.path.length }
+                    .joinToString("; ") { "${it.name}=${it.value}" }
+                if (cookieHeader.isNotEmpty()) request.header("Cookie", cookieHeader)
+            }
+            val contentType = headers.keys().asSequence().firstOrNull { it.equals("content-type", true) }
+                ?.let { headers.getString(it).toMediaTypeOrNull() }
+            val requestBody = when (method) {
+                "GET", "HEAD" -> null
+                "POST", "PUT", "PATCH" -> (payload ?: byteArrayOf()).toRequestBody(contentType)
+                else -> payload?.toRequestBody(contentType)
+            }
+            request.method(method, requestBody)
+            val call = client.newCall(request.build())
+            call.timeout().timeout(remaining(requestDeadline), TimeUnit.MILLISECONDS)
+            call.execute().use { response ->
+                if (useCookies) Cookie.parseAll(target, response.headers).forEach(::saveCookie)
+                val location = response.header("Location")
+                if (location != null && response.code in redirectCodes && redirect != "manual") {
+                    check(redirect == "follow" && hop < 5) { "Redirect rejected" }
+                    target = target.resolve(location) ?: error("Invalid redirect URL")
+                    if (response.code in setOf(301, 302, 303) && method != "HEAD") {
+                        method = "GET"
+                        payload = null
+                    }
+                } else {
+                    val responseHeaders = JSONObject()
+                    response.headers.names().forEach { name ->
+                        responseHeaders.put(name.lowercase(Locale.ROOT), response.headers.values(name).joinToString(", "))
+                    }
+                    return JSONObject().put("status", response.code).put("statusText", response.message)
+                        .put("url", response.request.url.toString()).put("redirected", hop > 0)
+                        .put("headers", responseHeaders).put("setCookies", JSONArray(response.headers.values("Set-Cookie")))
+                        .put("body", binary(response.body?.byteStream()?.let(::boundedRead) ?: byteArrayOf()))
+                }
+            }
+        }
+        error("Redirect limit exceeded")
+    }
+
+    private fun allowedHost(host: String): Boolean = plugin.hosts.any { rule ->
+        val pattern = rule.lowercase(Locale.ROOT)
+        host == pattern || (pattern.startsWith("*.") && host.endsWith(pattern.substring(1)))
+    }
+
+    private fun deviceId(): String = synchronized(deviceLock) {
+        prefs.getString("__coda.deviceId", null) ?: UUID.randomUUID().toString().also {
+            prefs.edit().putString("__coda.deviceId", it).apply()
+        }
+    }
+
+    private fun parseUrl(input: String, base: String?): JSONObject {
+        val url = (if (base == null) input.toHttpUrlOrNull() else base.toHttpUrlOrNull()?.resolve(input))
+            ?: error("Invalid URL")
+        return JSONObject().put("protocol", url.scheme + ":").put("username", url.encodedUsername)
+            .put("password", url.encodedPassword).put("hostname", if (':' in url.host) "[${url.host}]" else url.host)
+            .put("port", if (url.port == HttpUrl.defaultPort(url.scheme)) "" else url.port.toString())
+            .put("pathname", url.encodedPath).put("search", url.encodedQuery?.let { "?$it" } ?: "")
+            .put("hash", url.encodedFragment?.let { "#$it" } ?: "")
+    }
+
+    private fun cookieKey(cookie: Cookie): String = "${cookie.domain}\n${cookie.path}\n${cookie.name}"
+
+    private fun cookies(): List<Cookie> = cookiePrefs.all.mapNotNull { (key, value) ->
+        val url = "https://" + key.substringBefore('\n') + "/"
+        val cookie = url.toHttpUrlOrNull()?.let { Cookie.parse(it, value as? String ?: return@mapNotNull null) }
+        if (cookie != null && cookie.expiresAt > System.currentTimeMillis()) cookie
+        else {
+            cookiePrefs.edit().remove(key).apply()
+            null
+        }
+    }
+
+    private fun saveCookie(cookie: Cookie) {
+        val key = cookieKey(cookie)
+        if (cookie.expiresAt <= System.currentTimeMillis()) cookiePrefs.edit().remove(key).apply()
+        else if (cookie.toString().length <= 4_096 && (cookiePrefs.contains(key) || cookiePrefs.all.size < 256)) {
+            cookiePrefs.edit().putString(key, cookie.toString()).apply()
+        }
+    }
+
+    private fun multipart(fields: JSONArray): JSONObject {
+        val builder = MultipartBody.Builder().setType(MultipartBody.FORM)
+        var total = 0
+        for (index in 0 until fields.length()) {
+            val field = fields.getJSONObject(index)
+            val content = bytes(field.get("value"))
+            total += content.size
+            require(total <= MAX_BYTES)
+            val file = field.optString("filename").takeUnless { field.isNull("filename") }
+            val type = field.optString("contentType").toMediaTypeOrNull()
+            builder.addFormDataPart(field.getString("name"), file, content.toRequestBody(type))
+        }
+        val body = builder.build()
+        require(body.contentLength() <= MAX_BYTES)
+        val buffer = Buffer()
+        body.writeTo(buffer)
+        return JSONObject().put("body", binary(buffer.readByteArray())).put("contentType", body.contentType().toString())
+    }
+
+    private fun cipher(options: JSONObject): ByteArray {
+        val algorithm = when (options.getString("algorithm")) {
+            "aes" -> "AES"
+            "des" -> "DES"
+            "3des" -> "DESede"
+            else -> error("Unsupported cipher")
+        }
+        val mode = options.getString("mode").uppercase(Locale.ROOT)
+        require(mode in setOf("ECB", "CBC", "CTR", "GCM"))
+        val padded = options.getBoolean("padding") && (mode == "ECB" || mode == "CBC")
+        val cipher = Cipher.getInstance("$algorithm/$mode/" + if (padded) "PKCS5Padding" else "NoPadding")
+        val encrypt = options.getBoolean("encrypt")
+        val operation = if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE
+        val key = SecretKeySpec(bytes(options.get("key")), algorithm)
+        val input = bytes(options.get("data"))
+        val iv = options.opt("iv")?.takeUnless { it == JSONObject.NULL }?.let(::bytes)
+        when (mode) {
+            "ECB" -> cipher.init(operation, key)
+            "GCM" -> {
+                val tag = options.opt("tag")?.takeUnless { it == JSONObject.NULL }?.let(::bytes) ?: byteArrayOf()
+                cipher.init(operation, key, GCMParameterSpec(if (tag.isEmpty()) 128 else tag.size * 8, requireNotNull(iv)))
+                options.opt("aad")?.takeUnless { it == JSONObject.NULL }?.let { cipher.updateAAD(bytes(it)) }
+                return cipher.doFinal(if (encrypt) input else input + tag)
+            }
+            else -> cipher.init(operation, key, IvParameterSpec(iv ?: ByteArray(cipher.blockSize)))
+        }
+        return cipher.doFinal(input)
+    }
+
+    private fun rsa(input: ByteArray, encoded: String, padding: String): ByteArray {
+        val factory = KeyFactory.getInstance("RSA")
+        val key = if (padding == "none" && encoded.matches(Regex("[0-9a-fA-F]+"))) {
+            factory.generatePublic(RSAPublicKeySpec(BigInteger(encoded, 16), BigInteger.valueOf(65537)))
+        } else {
+            val raw = encoded.lineSequence().filterNot { it.startsWith("-----") }.joinToString("").filterNot(Char::isWhitespace)
+            factory.generatePublic(X509EncodedKeySpec(Base64.getDecoder().decode(raw)))
+        }
+        val algorithm = when (padding) {
+            "none" -> "NoPadding"
+            "pkcs1" -> "PKCS1Padding"
+            "oaep" -> "OAEPWithSHA-1AndMGF1Padding"
+            "oaep-sha256" -> "OAEPWithSHA-256AndMGF1Padding"
+            else -> error("Unsupported RSA padding")
+        }
+        val cipher = Cipher.getInstance("RSA/ECB/$algorithm")
+        if (padding == "oaep-sha256") {
+            cipher.init(Cipher.ENCRYPT_MODE, key, OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT))
+        } else cipher.init(Cipher.ENCRYPT_MODE, key)
+        return cipher.doFinal(input)
+    }
+
+    private fun remaining(deadline: Long): Long =
+        TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).also { check(it > 0) { "Plugin execution timed out" } }
+
+    private fun bytes(value: Any): ByteArray = when (value) {
+        is String -> value.encodeToByteArray()
+        is JSONObject -> value.getString("\$bytes").hexToByteArray()
+        is JSONArray -> ByteArray(value.length().also { require(it <= MAX_BYTES) }) { index ->
+            value.getInt(index).also { require(it in 0..255) }.toByte()
+        }
+        else -> error("Expected plugin byte data")
+    }
+
+    private fun binary(bytes: ByteArray) = JSONObject().put("\$bytes", bytes.toHexString())
+
+    private fun latin1(text: String): ByteArray = ByteArray(text.length) { i ->
+        text[i].code.also { require(it <= 255) }.toByte()
+    }
+
+    private fun boundedRead(input: InputStream): ByteArray {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) return output.toByteArray()
+            require(output.size() + count <= MAX_BYTES) { "Plugin data exceeds size limit" }
+            output.write(buffer, 0, count)
+        }
+    }
+
+    private fun inflate(data: ByteArray, format: String): ByteArray {
+        if (format == "auto") {
+            if (data.size >= 2 && data[0] == 0x1f.toByte() && data[1] == 0x8b.toByte()) return inflate(data, "gzip")
+            return try { inflate(data, "zlib") } catch (_: java.util.zip.ZipException) { inflate(data, "raw") }
+        }
+        if (format == "gzip") return GZIPInputStream(data.inputStream()).use(::boundedRead)
+        require(format == "zlib" || format == "raw")
+        val inflater = Inflater(format == "raw")
+        return try { InflaterInputStream(data.inputStream(), inflater).use(::boundedRead) }
+        finally { inflater.end() }
+    }
+
+    private fun deflate(data: ByteArray, format: String): ByteArray {
+        val output = ByteArrayOutputStream()
+        if (format == "gzip") {
+            GZIPOutputStream(output).use { it.write(data) }
+        } else {
+            require(format == "zlib" || format == "raw")
+            val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, format == "raw")
+            try { DeflaterOutputStream(output, deflater).use { it.write(data) } }
+            finally { deflater.end() }
+        }
+        return output.toByteArray()
+    }
+
+    private fun hashName(name: String) = when (name.lowercase(Locale.ROOT).replace("-", "")) {
+        "md5" -> "MD5"
+        "sha1" -> "SHA-1"
+        "sha256" -> "SHA-256"
+        "sha384" -> "SHA-384"
+        "sha512" -> "SHA-512"
+        else -> error("Unsupported digest: $name")
+    }
+
+    private companion object {
+        const val TIMEOUT_MS = 25_000
+        const val MAX_BYTES = 4_000_000
+        val deviceLock = Any()
+        val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build()
+        val redirectCodes = setOf(301, 302, 303, 307, 308)
+        val transportHeaders = setOf("host", "content-length", "transfer-encoding", "connection")
+        val privateHeaders = setOf("authorization", "proxy-authorization", "cookie")
     }
 }
