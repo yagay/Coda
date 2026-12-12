@@ -39,6 +39,31 @@ import java.util.zip.ZipOutputStream
 class QuickJsHostTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
 
+    @Test fun foreignAudioSourceReceivesOriginalPlatformAndSdkShape() = runBlocking {
+        val originManifest = JSONObject("""{"id":"origin-test","sources":[{"id":"origin","requires":["search@1"]}]}""")
+        val foreignManifest = JSONObject("""{"id":"foreign-test","sources":[{"id":"foreign","requires":["playback.audio@1"]}]}""")
+        val originScript = """module.exports.activate = coda => coda.sources.register({id:"origin", capabilities:{"search@1":{async searchSongs(){return {items:[]}}}}});"""
+        val foreignScript = """
+            module.exports.activate = coda => coda.sources.register({
+              id:"foreign", capabilities:{"playback.audio@1":{
+                foreignSongs:true, async getAudioSource(song){
+                  if(song.source !== "origin" || song.artists[0] !== "Singer" || song.album !== "Album" || song.data.key !== "kept") throw new Error("shape");
+                  return {url:"https://example.com/test.mp3",quality:"standard"};
+                }
+              }}
+            });
+        """.trimIndent()
+        val result = registerPlugins(context, listOf(
+            PluginRegistry.Installed(PluginPackage(originManifest, originScript, JSONObject()), true),
+            PluginRegistry.Installed(PluginPackage(foreignManifest, foreignScript, JSONObject()), true)
+        ))
+        val origin = result.sources.first { it.id == "origin" }
+        val track = JSONObject("""{"id":"123","title":"Song","artists":[{"name":"Singer"}],"album":{"name":"Album"},"data":{"key":"kept"}}""")
+        val (source, payload) = PluginAudioRoutes.candidates(track, origin, result.sources).single()
+        val audio = PluginHost(context, source.plugin).invoke("playback.audio@1","getAudioSource",JSONArray().put(payload).put("standard"),source.id) as JSONObject
+        assertEquals("https://example.com/test.mp3", audio.getString("url"))
+    }
+
     @Test fun registrationReportsActualMembersAndMissingSources() = runBlocking {
         val manifest = JSONObject("""{"id":"registration-test","sources":[{"id":"one","requires":["search@1","coda.home@1"]},{"id":"missing","requires":["search@1"]}]}""")
         val script = """

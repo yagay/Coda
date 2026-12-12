@@ -107,7 +107,7 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                 else appendLine("const value = await codaCall(globalThis.__coda_invoke__, " +
                     listOf(source, capability, member, args.toString()).joinToString(", ", transform = JSONObject::quote) + ");")
                 appendLine("return JSON.stringify({value: value ?? null});")
-                appendLine("} catch (error) { return JSON.stringify({error: String(error)}); }")
+                appendLine("} catch (error) { return JSON.stringify({error: String(error), code: String(error && error.code || error && error.name || 'script')}); }")
                 appendLine("finally { globalThis.__coda_deactivate__(); }")
                 appendLine("})()")
             }
@@ -129,16 +129,24 @@ class PluginHost(private val context: Context, private val plugin: PluginPackage
                     } else dispatch(method, arguments, deadline, files)
                     JSONObject().put("value", value).toString()
                 } catch (error: Exception) {
+                    PluginDiagnostics.record(plugin.id, source, "bridge", error.javaClass.simpleName)
                     JSONObject().put("error", JSONObject().put("code", "host")
                         .put("message", error.message ?: "Host operation failed")).toString()
                 }
             }
-            val result = JSONObject(QuickJs.evaluate(script, bridge, timeout))
+            val result = try {
+                JSONObject(QuickJs.evaluate(script, bridge, timeout))
+            } catch (failure: Exception) {
+                PluginDiagnostics.record(plugin.id, source, "$capability.$member", failure.javaClass.simpleName)
+                throw failure
+            }
             if (result.has("error")) {
                 // Do not log plugin-supplied text, credentials, URLs or request bodies.
                 android.util.Log.w("YCodaPlugin", "${plugin.id}/$source $capability.$member failed")
+                PluginDiagnostics.record(plugin.id, source, "$capability.$member", result.optString("code", "script"))
                 error("${plugin.id} · $capability.$member: " + result.getString("error"))
             }
+            PluginDiagnostics.record(plugin.id, source, "$capability.$member", "ok")
             if (probe) registrations else result.opt("value")
         }
 

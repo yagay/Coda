@@ -348,12 +348,10 @@ class MainActivity : ComponentActivity() {
         fun pluginSong(song: JSONObject) = JSONObject(song.toString()).apply { remove("_ycodaPlugin"); remove("_ycodaSource") }
         suspend fun resolveAudio(song: JSONObject, source: PluginSource): JSONObject {
             val track = pluginSong(song)
-            val lxTrack = LxSource.track(track, source.id)
-            val mapped = if (lxTrack == null) emptyList() else sources.filter { it.plugin.manifest.optBoolean("lx") }
-            var failure: Exception? = null
-            for (candidate in listOf(source) + mapped) {
+            val candidates = PluginAudioRoutes.candidates(track, source, sources)
+            val failures = mutableListOf<String>()
+            for ((candidate, payload) in candidates) {
                 try {
-                    val payload = if (candidate == source) track else checkNotNull(lxTrack)
                     val args = JSONArray().put(payload).put("standard")
                     val result = PluginHost(this@MainActivity, candidate.plugin)
                         .invoke("playback.audio@1", "getAudioSource", args, candidate.id) as JSONObject
@@ -363,11 +361,11 @@ class MainActivity : ComponentActivity() {
                     return result
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (error: Exception) {
-                    if (failure == null) failure = error
+                } catch (failure: Exception) {
+                    failures.add(candidate.name + "：" + (failure.message ?: "播放解析失败").take(160))
                 }
             }
-            throw failure ?: IllegalStateException("没有可用音源")
+            error(if (failures.isEmpty()) "没有兼容的播放音源" else failures.joinToString("\n"))
         }
         suspend fun resolveLyrics(song: JSONObject, source: PluginSource): JSONObject? {
             val track = pluginSong(song)
@@ -672,7 +670,32 @@ class MainActivity : ComponentActivity() {
                     }
                     2 -> {
                         Text("插件管理",style=MaterialTheme.typography.titleLarge)
-                        TextButton(enabled = !registration.checking && !busy, onClick = { registrationRevision++ }) { Text("重新检测音源") }
+                        registry.loadFailures.forEach { (id, message) ->
+                            Text("$id：$message", color=MaterialTheme.colorScheme.error)
+                        }
+                        Row {
+                            TextButton(enabled = !registration.checking && !busy, onClick = { registrationRevision++ }) { Text("重新检测音源") }
+                            TextButton(enabled = !registration.checking, onClick = {
+                                val report = buildString {
+                                    appendLine("YCoda 插件诊断")
+                                    appendLine("Android API: " + android.os.Build.VERSION.SDK_INT)
+                                    appendLine("已安装: " + installed.size + "；已注册: " + sources.size)
+                                    installed.forEach { item ->
+                                        appendLine(item.plugin.id + " v" + item.plugin.manifest.optString("version") + " enabled=" + item.enabled)
+                                        sources.filter { it.plugin.id == item.plugin.id }.forEach { source ->
+                                            appendLine("  " + source.id + ": " + source.capabilities.sorted().joinToString())
+                                            appendLine("  foreignSongs=" + (source.value("playback.audio@1", "foreignSongs") == true))
+                                        }
+                                        registration.failures[item.plugin.id]?.let { appendLine("  初始化失败（详情见界面）") }
+                                    }
+                                    appendLine("运行记录（不含请求地址、参数或账号）：")
+                                    append(PluginDiagnostics.report())
+                                }
+                                val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("YCoda 插件诊断", report))
+                                android.widget.Toast.makeText(this@MainActivity, "诊断已复制", android.widget.Toast.LENGTH_SHORT).show()
+                            }) { Text("复制诊断") }
+                        }
                         Button(enabled=!busy,onClick={pending=registry.sample()}){Text("启用 iTunes 试听示例")}
                         OutlinedButton(enabled=!busy,onClick={importer.launch(arrayOf("*/*"))}){Text("导入 .codaplugin")}
                         OutlinedButton(enabled=!busy,onClick={lxImporter.launch(arrayOf("*/*"))}){Text("导入洛雪 .js 音源")}

@@ -12,6 +12,8 @@ internal class PluginRegistry(private val context: Context) {
 
     data class Installed(val plugin: PluginPackage, val enabled: Boolean)
     data class Candidate(val plugin: PluginPackage, val archive: ByteArray?)
+    @Volatile var loadFailures: Map<String, String> = emptyMap()
+        private set
 
     fun sample(): Candidate = Candidate(PluginPackage.sample(context), null)
 
@@ -31,14 +33,23 @@ internal class PluginRegistry(private val context: Context) {
     }
 
     fun load(): List<Installed> {
+        val failures = linkedMapOf<String, String>()
         val installed = directory.listFiles().orEmpty().asSequence()
             .filter { it.name.endsWith(".codaplugin") || it.name.endsWith(".codaplugin.bak") }
             .map { it.name.removeSuffix(".bak").removeSuffix(".codaplugin") }
-            .distinct().sorted().map { id ->
-                val plugin = archive(id).openRead().use(PluginPackage::read)
-                require(plugin.id == id)
-                Installed(plugin, settings.getBoolean("enabled-$id", true))
+            .distinct().sorted().mapNotNull { id ->
+                try {
+                    require(id.matches(Regex("[a-z0-9-]{1,64}")))
+                    val plugin = archive(id).openRead().use(PluginPackage::read)
+                    require(plugin.id == id)
+                    Installed(plugin, settings.getBoolean("enabled-$id", true))
+                } catch (failure: Exception) {
+                    failures[id] = "插件包读取失败：" + failure.javaClass.simpleName
+                    PluginDiagnostics.record(id, "", "archive.load", failure.javaClass.simpleName)
+                    null
+                }
             }.toList()
+        loadFailures = failures
         if (!settings.contains("enabled-$SAMPLE_ID")) return installed
         return listOf(Installed(sample().plugin, settings.getBoolean("enabled-$SAMPLE_ID", false))) + installed
     }
